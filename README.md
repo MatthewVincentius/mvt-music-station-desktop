@@ -5,7 +5,7 @@
 ## Fitur Utama
 - **UI GPU Native (`gpui 0.3.0` + `gpui_platform 0.3.0`)**: Win32 + DirectX + DirectWrite, RAM sangat ringan, ~0% CPU/GPU saat diam.
 - **Audio Native Rust (`rodio 0.20` + `symphonia`)**: memutar M4A/AAC (`itag=140`) secara atomik lewat `yt-dlp.exe` tanpa suara statis/race condition.
-- **Berjalan pada frekuensi 2 Channel, 16 bit, 48000 Hz
+- **Berjalan pada frekuensi 2 Channel, 16 bit, 48000 Hz**
 - **Sync Akun YouTube Music**: otomatis membaca cookies & memakai database SQLite sehingga playlist, lagu disukai, dan riwayat tetap terbawa.
 - **Fitur Tambahan**:
   - Toggle **Normal / Lite** 1 klik untuk Reduce Performance
