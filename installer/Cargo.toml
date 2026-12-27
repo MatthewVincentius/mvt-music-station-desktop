@@ -1,6 +1,6 @@
 [package]
 name = "mvt-setup"
-version = "3.10.4"
+version = "3.10.13"
 edition = "2021"
 
 [[bin]]

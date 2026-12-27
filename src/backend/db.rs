@@ -70,6 +70,12 @@ pub fn init_db(db_path: &Path) -> Result<Connection> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS custom_lyrics (
+            track_key TEXT PRIMARY KEY,
+            lyrics_text TEXT NOT NULL,
+            updated_at TEXT DEFAULT (datetime('now'))
+        );
         ",
     )?;
     Ok(conn)
@@ -89,6 +95,35 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
         "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn get_custom_lyric(conn: &Connection, track_key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT lyrics_text FROM custom_lyrics WHERE track_key = ?1",
+        params![track_key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+pub fn save_custom_lyric(conn: &Connection, track_key: &str, lyrics_text: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO custom_lyrics (track_key, lyrics_text, updated_at)
+         VALUES (?1, ?2, datetime('now'))
+         ON CONFLICT(track_key) DO UPDATE SET
+             lyrics_text = excluded.lyrics_text,
+             updated_at = datetime('now')",
+        params![track_key, lyrics_text],
+    )?;
+    Ok(())
+}
+
+pub fn delete_custom_lyric(conn: &Connection, track_key: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM custom_lyrics WHERE track_key = ?1",
+        params![track_key],
     )?;
     Ok(())
 }

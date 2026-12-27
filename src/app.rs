@@ -1,5 +1,5 @@
 use crate::audio::AudioEngine;
-use crate::backend::{db, spotify, youtube, ytmusic};
+use crate::backend::{db, lyrics, spotify, youtube, ytmusic};
 use crate::images::ThumbLoader;
 use crate::models::{HomeData, Playlist, Track, YTMusicShelfItem as ShelfItem};
 use crate::theme::Theme;
@@ -242,6 +242,10 @@ enum AppEvent {
     AudioFailed(String),
     UrlResolved(Vec<Track>),
     AutoplayLoaded(Vec<Track>),
+    LyricsLoaded {
+        track_key: String,
+        lyrics: Option<lyrics::LyricsResult>,
+    },
     CookiesPicked(String),
     SpCookiesPicked(String),
     ThumbReady,
@@ -322,6 +326,8 @@ pub struct MvtApp {
 
     queue: Vec<Track>,
     queue_index: Option<usize>,
+    queue_drag_from: Option<usize>,
+    queue_drag_over: Option<usize>,
     np_queue_scroll: ScrollHandle,
     side_queue_scroll: ScrollHandle,
     needs_queue_scroll: bool,
@@ -335,6 +341,17 @@ pub struct MvtApp {
     volume: f32,
     is_muted: bool,
     loading_autoplay: bool,
+    lyrics_key: String,
+    lyrics_loading: bool,
+    lyrics_data: Option<lyrics::LyricsResult>,
+    show_lyrics: bool,
+    editing_lyrics: bool,
+    lyrics_draft: String,
+    lyrics_cursor: usize,
+    lyrics_sel_anchor: Option<usize>,
+    lyrics_selecting: bool,
+    lyrics_edit_focus: FocusHandle,
+    lyrics_editor_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
 
     dragging_seek: bool,
     dragging_vol: bool,
@@ -483,6 +500,8 @@ impl MvtApp {
             ytm_browse_loading: false,
             queue: last_queue,
             queue_index: last_queue_index,
+            queue_drag_from: None,
+            queue_drag_over: None,
             np_queue_scroll: ScrollHandle::new(),
             side_queue_scroll: ScrollHandle::new(),
             needs_queue_scroll: last_queue_index.is_some(),
@@ -496,6 +515,17 @@ impl MvtApp {
             volume: last_volume,
             is_muted: last_muted,
             loading_autoplay: false,
+            lyrics_key: String::new(),
+            lyrics_loading: false,
+            lyrics_data: None,
+            show_lyrics: true,
+            editing_lyrics: false,
+            lyrics_draft: String::new(),
+            lyrics_cursor: 0,
+            lyrics_sel_anchor: None,
+            lyrics_selecting: false,
+            lyrics_edit_focus: cx.focus_handle(),
+            lyrics_editor_bounds: Arc::new(Mutex::new(None)),
             dragging_seek: false,
             dragging_vol: false,
             seek_bounds: Arc::new(Mutex::new(None)),
@@ -634,8 +664,9 @@ impl MvtApp {
 
                         app.blink_tick = app.blink_tick.wrapping_add(1);
                         let search_blink = live_active
-                            && app.search_box_focused.load(Ordering::Relaxed)
-                            && app.blink_tick % 6 == 0;
+                            && (app.search_box_focused.load(Ordering::Relaxed)
+                                || app.editing_lyrics)
+                            && app.blink_tick % 4 == 0;
                         if !app.splash_done && app.splash_start.elapsed().as_secs_f32() >= 2.2 {
                             app.splash_done = true;
                             cx.notify();
@@ -845,6 +876,12 @@ impl MvtApp {
                         self.start_play_track(next_track);
                     } else {
                         self.is_playing = false;
+                    }
+                }
+                AppEvent::LyricsLoaded { track_key, lyrics } => {
+                    if self.lyrics_key == track_key {
+                        self.lyrics_loading = false;
+                        self.lyrics_data = lyrics;
                     }
                 }
                 AppEvent::CookiesPicked(path) => {
@@ -1326,9 +1363,275 @@ impl MvtApp {
         }
     }
 
+    fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+        let mut i = idx.min(s.len());
+        while i > 0 && !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+
+    fn prev_char_boundary(s: &str, idx: usize) -> usize {
+        let i = Self::clamp_char_boundary(s, idx);
+        if i == 0 {
+            return 0;
+        }
+        s[..i].char_indices().next_back().map(|(pos, _)| pos).unwrap_or(0)
+    }
+
+    fn next_char_boundary(s: &str, idx: usize) -> usize {
+        let i = Self::clamp_char_boundary(s, idx);
+        if i >= s.len() {
+            return s.len();
+        }
+        s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(s.len())
+    }
+
+    fn line_byte_ranges(s: &str) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for (idx, b) in s.bytes().enumerate() {
+            if b == b'\n' {
+                ranges.push((start, idx));
+                start = idx + 1;
+            }
+        }
+        ranges.push((start, s.len()));
+        ranges
+    }
+
+    fn cursor_line_bounds(s: &str, idx: usize) -> (usize, usize) {
+        let cur = Self::clamp_char_boundary(s, idx);
+        let start = s[..cur].rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let end = s[cur..].find('\n').map(|p| cur + p).unwrap_or(s.len());
+        (start, end)
+    }
+
+    fn cursor_move_vertical(s: &str, idx: usize, dir: isize) -> usize {
+        let cur = Self::clamp_char_boundary(s, idx);
+        let ranges = Self::line_byte_ranges(s);
+        if ranges.is_empty() {
+            return 0;
+        }
+        let mut line_idx = ranges.len() - 1;
+        for (i, &(st, en)) in ranges.iter().enumerate() {
+            if cur >= st && cur <= en {
+                line_idx = i;
+                break;
+            }
+        }
+        let (st, _) = ranges[line_idx];
+        let col_chars = s[st..cur].chars().count();
+        let target_idx = (line_idx as isize + dir).clamp(0, (ranges.len() - 1) as isize) as usize;
+        let (tst, ten) = ranges[target_idx];
+        let line_slice = &s[tst..ten];
+        line_slice
+            .char_indices()
+            .nth(col_chars)
+            .map(|(off, _)| tst + off)
+            .unwrap_or(ten)
+    }
+
+    fn seek_relative(&mut self, delta_sec: f64) {
+        let dur = if self.current_dur > 0.0 {
+            self.current_dur
+        } else {
+            self.current_track()
+                .map(|c| c.duration_sec as f64)
+                .unwrap_or(0.0)
+        };
+        if dur <= 0.0 {
+            return;
+        }
+        let next_sec = (self.current_sec + delta_sec).clamp(0.0, dur);
+        self.current_sec = next_sec;
+        self.last_sec_int = next_sec.floor() as i64;
+        self.audio.seek(next_sec);
+    }
+
+    fn adjust_volume(&mut self, delta: f32) {
+        let next = (self.volume + delta).clamp(0.0, 1.0);
+        // Bulatkan ke kelipatan 0.01 agar persentase rapi
+        let next = (next * 100.0).round() / 100.0;
+        self.volume = next;
+        self.is_muted = next == 0.0;
+        self.audio.set_volume(next);
+        self.save_volume_state();
+        self.set_toast(format!("Volume: {}%", (next * 100.0).round() as i32), false);
+    }
+
+    fn lyrics_selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = Self::clamp_char_boundary(&self.lyrics_draft, self.lyrics_sel_anchor?);
+        let cursor = Self::clamp_char_boundary(&self.lyrics_draft, self.lyrics_cursor);
+        if anchor == cursor {
+            None
+        } else {
+            Some((anchor.min(cursor), anchor.max(cursor)))
+        }
+    }
+
+    fn lyrics_delete_selection(&mut self) -> bool {
+        if let Some((start, end)) = self.lyrics_selection_range() {
+            self.lyrics_draft.drain(start..end);
+            self.lyrics_cursor = start;
+            self.lyrics_sel_anchor = None;
+            true
+        } else {
+            self.lyrics_sel_anchor = None;
+            false
+        }
+    }
+
+    fn byte_pos_from_editor_xy(s: &str, rel_x: f32, rel_y: f32) -> usize {
+        // Consolas: 1126/2048 ≈ 0.5498 * 15px; line_height(24px) + gap_1(4px) = 28px
+        let char_w = 15.0_f32 * 0.5498;
+        let line_h = 28.0_f32;
+        let ranges = Self::line_byte_ranges(s);
+        if ranges.is_empty() {
+            return 0;
+        }
+        let line_idx = ((rel_y.max(0.0) / line_h).floor() as usize).min(ranges.len() - 1);
+        let (st, en) = ranges[line_idx];
+        let col = (rel_x.max(0.0) / char_w).round() as usize;
+        let slice = &s[st..en];
+        slice
+            .char_indices()
+            .nth(col)
+            .map(|(off, _)| st + off)
+            .unwrap_or(en)
+    }
+
+    fn custom_lyrics_result(text: &str) -> lyrics::LyricsResult {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = normalized
+            .lines()
+            .map(|l| lyrics::LyricLine {
+                time_sec: None,
+                text: l.to_string(),
+            })
+            .collect();
+        lyrics::LyricsResult {
+            source: "Tersimpan".to_string(),
+            synced: false,
+            lines,
+        }
+    }
+
+    fn fetch_lyrics_for(&mut self, track: &Track) {
+        let key = track.track_key.clone();
+        self.lyrics_key = key.clone();
+        self.editing_lyrics = false;
+        self.lyrics_draft.clear();
+        self.lyrics_cursor = 0;
+        self.lyrics_sel_anchor = None;
+        self.lyrics_selecting = false;
+
+        let saved = self
+            .db
+            .lock()
+            .ok()
+            .and_then(|conn| db::get_custom_lyric(&conn, &key));
+        if let Some(text) = saved {
+            if !text.trim().is_empty() {
+                self.lyrics_loading = false;
+                self.lyrics_data = Some(Self::custom_lyrics_result(&text));
+                return;
+            }
+        }
+
+        self.fetch_lyrics_from_web(track);
+    }
+
+    fn fetch_lyrics_from_web(&mut self, track: &Track) {
+        let key = track.track_key.clone();
+        self.lyrics_key = key.clone();
+        self.lyrics_loading = true;
+        self.lyrics_data = None;
+        let tx = self.tx.clone();
+        let http = self.http.clone();
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        tokio_rt().spawn(async move {
+            let res = lyrics::fetch_romaji_lyrics(&http, &title, &artist).await;
+            let _ = tx.send(AppEvent::LyricsLoaded {
+                track_key: key,
+                lyrics: res,
+            });
+        });
+    }
+
+    fn save_lyrics_edit(&mut self, track_key: &str) {
+        let normalized = self
+            .lyrics_draft
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        let trimmed = normalized.trim().to_string();
+        if trimmed.is_empty() {
+            if let Ok(conn) = self.db.lock() {
+                let _ = db::delete_custom_lyric(&conn, track_key);
+            }
+            self.editing_lyrics = false;
+            self.lyrics_draft.clear();
+            self.lyrics_cursor = 0;
+            self.lyrics_sel_anchor = None;
+            self.lyrics_selecting = false;
+            self.lyrics_data = None;
+            let msg = self
+                .tr("Lirik kustom dihapus", "Custom lyrics cleared")
+                .to_string();
+            self.set_toast(msg, false);
+            return;
+        }
+
+        let save_err = self.db.lock().ok().and_then(|conn| {
+            db::save_custom_lyric(&conn, track_key, &trimmed)
+                .err()
+                .map(|e| e.to_string())
+        });
+        if let Some(e) = save_err {
+            self.set_toast(format!("Gagal menyimpan lirik: {e}"), true);
+            return;
+        }
+        self.lyrics_key = track_key.to_string();
+        self.lyrics_loading = false;
+        self.lyrics_data = Some(Self::custom_lyrics_result(&trimmed));
+        self.editing_lyrics = false;
+        self.lyrics_draft.clear();
+        self.lyrics_cursor = 0;
+        self.lyrics_sel_anchor = None;
+        self.lyrics_selecting = false;
+        let msg = self
+            .tr(
+                "Lirik tersimpan untuk lagu ini",
+                "Lyrics saved for this track",
+            )
+            .to_string();
+        self.set_toast(msg, false);
+    }
+
+    fn reset_lyrics_to_auto(&mut self, track: &Track) {
+        if let Ok(conn) = self.db.lock() {
+            let _ = db::delete_custom_lyric(&conn, &track.track_key);
+        }
+        self.editing_lyrics = false;
+        self.lyrics_draft.clear();
+        self.lyrics_cursor = 0;
+        self.lyrics_sel_anchor = None;
+        self.lyrics_selecting = false;
+        let msg = self
+            .tr(
+                "Mencari ulang lirik otomatis...",
+                "Re-fetching automatic lyrics...",
+            )
+            .to_string();
+        self.set_toast(msg, false);
+        self.fetch_lyrics_from_web(track);
+    }
+
     fn start_play_track(&mut self, track: Track) {
         static LOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let my_gen = LOAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        self.fetch_lyrics_for(&track);
 
         // Hentikan lagu sebelumnya segera agar tidak terus terputar di bawah judul lagu baru
         self.audio.stop();
@@ -1612,6 +1915,26 @@ impl MvtApp {
         }
         self.save_queue_state();
         self.set_toast(&format!("Ditambahkan ke antrean: {}", title), false);
+    }
+
+    fn reorder_queue(&mut self, from: usize, to: usize) {
+        if from >= self.queue.len() || to >= self.queue.len() || from == to {
+            return;
+        }
+        let item = self.queue.remove(from);
+        self.queue.insert(to, item);
+        if let Some(cur) = self.queue_index {
+            self.queue_index = Some(if cur == from {
+                to
+            } else if from < cur && cur <= to {
+                cur - 1
+            } else if to <= cur && cur < from {
+                cur + 1
+            } else {
+                cur
+            });
+        }
+        self.save_queue_state();
     }
 
     fn remove_from_queue(&mut self, idx: usize) {
@@ -2103,7 +2426,11 @@ impl MvtApp {
                                         div()
                                             .text_xs()
                                             .text_color(t.text_dim)
-                                            .child(format!("{} lagu", pl.track_count)),
+                                            .child(format!(
+                                                "{} {}",
+                                                pl.track_count,
+                                                self.tr("lagu", "songs")
+                                            )),
                                     ),
                             )
                             .child(
@@ -2173,7 +2500,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v3.10.4")),
+                            .child(div().text_color(t.text_muted).child("v3.10.13")),
                     ),
             )
     }
@@ -3085,12 +3412,12 @@ impl MvtApp {
                                                         ))
                                                         .child(if is_current {
                                                             if self.is_playing {
-                                                                "Jeda"
+                                                                self.tr("Jeda", "Pause")
                                                             } else {
-                                                                "Lanjutkan"
+                                                                self.tr("Lanjutkan", "Resume")
                                                             }
                                                         } else {
-                                                            "Putar Sekarang"
+                                                            self.tr("Putar Sekarang", "Play Now")
                                                         }),
                                                 )
                                                 .child(
@@ -3120,7 +3447,10 @@ impl MvtApp {
                                                             15.0,
                                                             t.accent_teal,
                                                         ))
-                                                        .child("Antrean & Radio Mix"),
+                                                        .child(self.tr(
+                                                            "Antrean & Radio Mix",
+                                                            "Queue & Radio Mix",
+                                                        )),
                                                 ),
                                         ),
                                 ),
@@ -3271,7 +3601,26 @@ impl MvtApp {
                                                     .text_lg()
                                                     .font_weight(gpui::FontWeight::BOLD)
                                                     .text_color(t.text)
-                                                    .child(shelf.title.clone()),
+                                                    .child(if self.lang == "en" {
+                                                        match shelf.title.trim().to_lowercase().as_str() {
+                                                            "dengarkan lagi" => "Listen again".to_string(),
+                                                            "favorit yang terlupakan" => "Forgotten favorites".to_string(),
+                                                            "acara untuk anda" => "Shows for you".to_string(),
+                                                            "pilihan cepat" => "Quick picks".to_string(),
+                                                            "mix untuk anda" => "Mixed for you".to_string(),
+                                                            "rekomendasi untuk anda" => "Recommended for you".to_string(),
+                                                            "video musik yang disarankan" => "Recommended music videos".to_string(),
+                                                            "album untuk anda" | "album rekomendasi" => "Recommended albums".to_string(),
+                                                            "rilis baru" => "New releases".to_string(),
+                                                            "playlist pilihan" => "Featured playlists".to_string(),
+                                                            "sedang tren" | "populer" => "Trending".to_string(),
+                                                            "artis serupa" => "Similar artists".to_string(),
+                                                            "dari perpustakaan anda" => "From your library".to_string(),
+                                                            _ => shelf.title.clone(),
+                                                        }
+                                                    } else {
+                                                        shelf.title.clone()
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -3363,17 +3712,32 @@ impl MvtApp {
 
         let status_label = if !self.cookies_found {
             (
-                "Belum ditemukan (default: D:\\MVTMusicStation\\Cookies\\cookies.txt)".to_string(),
+                self.tr(
+                    "Belum ditemukan (default: D:\\MVTMusicStation\\Cookies\\cookies.txt)",
+                    "Not found yet (default: D:\\MVTMusicStation\\Cookies\\cookies.txt)",
+                )
+                .to_string(),
                 t.accent_amber,
             )
         } else if self.cookies_has_sapisid {
             (
-                format!("Ditemukan & SAPISID valid ({})", self.cookies_path),
+                format!(
+                    "{} ({})",
+                    self.tr("Ditemukan & SAPISID valid", "Found & SAPISID valid"),
+                    self.cookies_path
+                ),
                 t.accent_teal,
             )
         } else {
             (
-                format!("File ditemukan, tapi SAPISID tidak ada ({})", self.cookies_path),
+                format!(
+                    "{} ({})",
+                    self.tr(
+                        "File ditemukan, tapi SAPISID tidak ada",
+                        "File found, but SAPISID is missing"
+                    ),
+                    self.cookies_path
+                ),
                 t.accent_amber,
             )
         };
@@ -3734,7 +4098,10 @@ impl MvtApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text)
-                            .child("File cookies.txt (YouTube Music Sync)"),
+                            .child(self.tr(
+                                "File cookies.txt (YouTube Music Sync)",
+                                "cookies.txt file (YouTube Music Sync)",
+                            )),
                     )
                     .child(
                         div()
@@ -3769,7 +4136,7 @@ impl MvtApp {
                                         cx.notify();
                                     }))
                                     .child(if self.picking_cookies {
-                                        "Membuka..."
+                                        self.tr("Membuka...", "Opening...")
                                     } else {
                                         "Browse..."
                                     }),
@@ -3791,7 +4158,7 @@ impl MvtApp {
                                         this.auto_detect_cookies();
                                         cx.notify();
                                     }))
-                                    .child("Deteksi Otomatis"),
+                                    .child(self.tr("Deteksi Otomatis", "Auto Detect")),
                             )
                             .when(
                                 !self.settings_cookies_draft.is_empty() || self.cookies_found,
@@ -3814,7 +4181,7 @@ impl MvtApp {
                                                 this.remove_yt_cookies();
                                                 cx.notify();
                                             }))
-                                            .child("Hapus"),
+                                            .child(self.tr("Hapus", "Remove")),
                                     )
                                 },
                             ),
@@ -3823,7 +4190,11 @@ impl MvtApp {
                         div()
                             .text_xs()
                             .text_color(status_label.1)
-                            .child(format!("Status saat ini: {}", status_label.0)),
+                            .child(format!(
+                                "{}: {}",
+                                self.tr("Status saat ini", "Current status"),
+                                status_label.0
+                            )),
                     ),
             )
             .child(
@@ -3841,7 +4212,10 @@ impl MvtApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text)
-                            .child("File cookies.txt (Spotify Sync)"),
+                            .child(self.tr(
+                                "File cookies.txt (Spotify Sync)",
+                                "cookies.txt file (Spotify Sync)",
+                            )),
                     )
                     .child(
                         div()
@@ -3876,7 +4250,7 @@ impl MvtApp {
                                         cx.notify();
                                     }))
                                     .child(if self.picking_sp_cookies {
-                                        "Membuka..."
+                                        self.tr("Membuka...", "Opening...")
                                     } else {
                                         "Browse..."
                                     }),
@@ -3903,7 +4277,7 @@ impl MvtApp {
                                                 this.remove_sp_cookies();
                                                 cx.notify();
                                             }))
-                                            .child("Hapus"),
+                                            .child(self.tr("Hapus", "Remove")),
                                     )
                                 },
                             ),
@@ -3919,11 +4293,25 @@ impl MvtApp {
                                 t.text_dim
                             })
                             .child(if self.sp_cookies_path.is_empty() {
-                                "Opsional - pilih file cookies.txt Spotify jika ingin sinkronisasi akun.".to_string()
+                                self.tr(
+                                    "Opsional - pilih file cookies.txt Spotify jika ingin sinkronisasi akun.",
+                                    "Optional - select a Spotify cookies.txt file to sync your account.",
+                                )
+                                .to_string()
                             } else if std::path::Path::new(&self.sp_cookies_path).exists() {
-                                format!("Status saat ini: Tersimpan ({})", self.sp_cookies_path)
+                                format!(
+                                    "{}: {} ({})",
+                                    self.tr("Status saat ini", "Current status"),
+                                    self.tr("Tersimpan", "Saved"),
+                                    self.sp_cookies_path
+                                )
                             } else {
-                                format!("Status saat ini: File tidak ditemukan ({})", self.sp_cookies_path)
+                                format!(
+                                    "{}: {} ({})",
+                                    self.tr("Status saat ini", "Current status"),
+                                    self.tr("File tidak ditemukan", "File not found"),
+                                    self.sp_cookies_path
+                                )
                             }),
                     ),
             )
@@ -3947,15 +4335,26 @@ impl MvtApp {
                                     .text_xs()
                                     .text_color(t.text_muted)
                                     .child(if self.yt_api_key.is_empty() {
-                                        "YouTube Data API v3 Key (opsional)".to_string()
+                                        self.tr(
+                                            "YouTube Data API v3 Key (opsional)",
+                                            "YouTube Data API v3 Key (optional)",
+                                        )
+                                        .to_string()
                                     } else {
-                                        "YouTube Data API v3 Key (opsional · tersimpan)".to_string()
+                                        self.tr(
+                                            "YouTube Data API v3 Key (opsional · tersimpan)",
+                                            "YouTube Data API v3 Key (optional · saved)",
+                                        )
+                                        .to_string()
                                     }),
                             )
                             .child(field_box(
                                 "set-ytkey-input",
                                 self.settings_yt_key_draft.clone(),
-                                "Kosongkan jika tidak ingin mengubah",
+                                self.tr(
+                                    "Kosongkan jika tidak ingin mengubah",
+                                    "Leave blank to keep unchanged",
+                                ),
                                 self.settings_active_field == SettingsField::YtKey,
                                 SettingsField::YtKey,
                                 true,
@@ -3971,12 +4370,18 @@ impl MvtApp {
                                 div()
                                     .text_xs()
                                     .text_color(t.text_muted)
-                                    .child("Spotify Client ID (opsional)"),
+                                    .child(self.tr(
+                                        "Spotify Client ID (opsional)",
+                                        "Spotify Client ID (optional)",
+                                    )),
                             )
                             .child(field_box(
                                 "set-spid-input",
                                 self.settings_sp_id_draft.clone(),
-                                "Client ID dari Spotify Developer",
+                                self.tr(
+                                    "Client ID dari Spotify Developer",
+                                    "Client ID from Spotify Developer",
+                                ),
                                 self.settings_active_field == SettingsField::SpId,
                                 SettingsField::SpId,
                                 false,
@@ -3993,15 +4398,26 @@ impl MvtApp {
                                     .text_xs()
                                     .text_color(t.text_muted)
                                     .child(if self.sp_secret.is_empty() {
-                                        "Spotify Client Secret (opsional)".to_string()
+                                        self.tr(
+                                            "Spotify Client Secret (opsional)",
+                                            "Spotify Client Secret (optional)",
+                                        )
+                                        .to_string()
                                     } else {
-                                        "Spotify Client Secret (opsional · tersimpan)".to_string()
+                                        self.tr(
+                                            "Spotify Client Secret (opsional · tersimpan)",
+                                            "Spotify Client Secret (optional · saved)",
+                                        )
+                                        .to_string()
                                     }),
                             )
                             .child(field_box(
                                 "set-spsecret-input",
                                 self.settings_sp_secret_draft.clone(),
-                                "Kosongkan jika tidak ingin mengubah",
+                                self.tr(
+                                    "Kosongkan jika tidak ingin mengubah",
+                                    "Leave blank to keep unchanged",
+                                ),
                                 self.settings_active_field == SettingsField::SpSecret,
                                 SettingsField::SpSecret,
                                 true,
@@ -4023,7 +4439,9 @@ impl MvtApp {
                         ytdlp::find_yt_dlp_path().display(),
                         ytdlp::find_ffmpeg_path()
                             .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "tidak ditemukan".into())
+                            .unwrap_or_else(|| self
+                                .tr("tidak ditemukan", "not found")
+                                .to_string())
                     )),
             )
             .child(
@@ -4131,13 +4549,13 @@ impl MvtApp {
                             this.go_back();
                             cx.notify();
                         }))
-                        .child("← Kembali"),
+                        .child(self.tr("← Kembali", "← Back")),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(t.text_dim)
-                        .child("SEDANG DIPUTAR"),
+                        .child(self.tr("SEDANG DIPUTAR", "NOW PLAYING")),
                 ),
         );
 
@@ -4147,7 +4565,10 @@ impl MvtApp {
                     .py_16()
                     .text_sm()
                     .text_color(t.text_muted)
-                    .child("Belum ada lagu yang sedang diputar."),
+                    .child(self.tr(
+                        "Belum ada lagu yang sedang diputar.",
+                        "No track is currently playing.",
+                    )),
             );
         };
 
@@ -4588,10 +5009,982 @@ impl MvtApp {
                                                         t.text_muted
                                                     },
                                                 ))
-                                                .child(if is_liked { "Disukai" } else { "Suka" }),
+                                                .child(if is_liked {
+                                                    self.tr("Disukai", "Liked")
+                                                } else {
+                                                    self.tr("Suka", "Like")
+                                                }),
                                         ),
                                 ),
-                        ),
+                        )
+                        .child({
+                            let is_cur_lyrics = self.lyrics_key == track.track_key;
+                            let tr_retry = track.clone();
+                            let tr_reset = track.clone();
+                            let tr_save_key = track.track_key.clone();
+                            let key_for_editor = track.track_key.clone();
+                            let source_label = if is_cur_lyrics {
+                                self.lyrics_data
+                                    .as_ref()
+                                    .map(|l| l.source.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let is_custom_saved = source_label == "Tersimpan";
+                            let editing_this = self.editing_lyrics;
+                            let draft_for_render = self.lyrics_draft.clone();
+                            let cursor_on = (std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                                / 530)
+                                % 2
+                                == 0;
+
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .mt_1()
+                                .mb_6()
+                                .p_5()
+                                .rounded_2xl()
+                                .bg(t.bg_surface)
+                                .border_1()
+                                .border_color(if editing_this {
+                                    t.accent_teal
+                                } else {
+                                    t.border
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(t.text)
+                                                        .child("Lyric"),
+                                                )
+                                                .when(!source_label.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_full()
+                                                            .bg(if is_custom_saved {
+                                                                t.accent_teal_soft
+                                                            } else {
+                                                                t.bg_card
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if is_custom_saved {
+                                                                t.accent_teal
+                                                            } else {
+                                                                t.border
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(if is_custom_saved {
+                                                                t.accent_teal
+                                                            } else {
+                                                                t.text_dim
+                                                            })
+                                                            .child(source_label),
+                                                    )
+                                                }),
+                                        )
+                                        .child(if editing_this {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("np-lyrics-save")
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(t.accent_teal_soft)
+                                                        .border_1()
+                                                        .border_color(t.accent_teal)
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(t.accent_teal)
+                                                        .hover(|s| {
+                                                            s.bg(t.accent_teal)
+                                                                .text_color(t.bg_root)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.save_lyrics_edit(&tr_save_key);
+                                                                window.focus(&this.root_focus, cx);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(self.tr("Simpan", "Save")),
+                                                )
+                                                .when(is_custom_saved, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("np-lyrics-reset")
+                                                            .cursor_pointer()
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .rounded_full()
+                                                            .bg(t.bg_card)
+                                                            .border_1()
+                                                            .border_color(t.border)
+                                                            .text_xs()
+                                                            .text_color(t.text_muted)
+                                                            .hover(|s| {
+                                                                s.bg(t.bg_card_hover)
+                                                                    .text_color(t.accent_rose)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.reset_lyrics_to_auto(
+                                                                        &tr_reset,
+                                                                    );
+                                                                    window.focus(
+                                                                        &this.root_focus,
+                                                                        cx,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(self.tr(
+                                                                "Reset ke Auto",
+                                                                "Reset to Auto",
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("np-lyrics-cancel")
+                                                        .cursor_pointer()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_xs()
+                                                        .text_color(t.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(t.bg_card_hover).text_color(t.text)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.editing_lyrics = false;
+                                                                this.lyrics_draft.clear();
+                                                                window.focus(&this.root_focus, cx);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(self.tr("Batal", "Cancel")),
+                                                )
+                                        } else {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("np-lyrics-edit")
+                                                        .cursor_pointer()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_xs()
+                                                        .text_color(t.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(t.bg_card_hover).text_color(t.text)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.show_lyrics = true;
+                                                                let current_text = if this
+                                                                    .lyrics_key
+                                                                    == key_for_editor
+                                                                {
+                                                                    this.lyrics_data
+                                                                        .as_ref()
+                                                                        .map(|l| {
+                                                                            l.lines
+                                                                                .iter()
+                                                                                .map(|ln| {
+                                                                                    ln.text
+                                                                                        .as_str()
+                                                                                })
+                                                                                .collect::<Vec<_>>()
+                                                                                .join("\n")
+                                                                        })
+                                                                        .unwrap_or_default()
+                                                                } else {
+                                                                    String::new()
+                                                                };
+                                                                this.lyrics_draft = current_text;
+                                                                this.lyrics_cursor =
+                                                                    this.lyrics_draft.len();
+                                                                this.editing_lyrics = true;
+                                                                window.focus(
+                                                                    &this.lyrics_edit_focus,
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(self.tr("Edit", "Edit")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("np-lyrics-refresh")
+                                                        .cursor_pointer()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_xs()
+                                                        .text_color(t.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(t.bg_card_hover).text_color(t.text)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.show_lyrics = true;
+                                                                this.fetch_lyrics_for(&tr_retry);
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if is_cur_lyrics {
+                                                            self.tr("Muat ulang", "Reload")
+                                                        } else {
+                                                            self.tr("Muat lirik", "Load lyrics")
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("np-lyrics-toggle")
+                                                        .cursor_pointer()
+                                                        .px_2p5()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_xs()
+                                                        .text_color(t.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(t.bg_card_hover).text_color(t.text)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.show_lyrics = !this.show_lyrics;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(if self.show_lyrics {
+                                                            self.tr("Sembunyikan", "Hide")
+                                                        } else {
+                                                            self.tr("Tampilkan", "Show")
+                                                        }),
+                                                )
+                                        }),
+                                )
+                                .when(self.show_lyrics, |el| {
+                                    if editing_this {
+                                        let key_for_save = track.track_key.clone();
+                                        let lb_store = self.lyrics_editor_bounds.clone();
+                                        let lb_down_base = self.lyrics_editor_bounds.clone();
+                                        #[cfg(target_os = "windows")]
+                                        let mono_font = "Consolas";
+                                        #[cfg(not(target_os = "windows"))]
+                                        let mono_font = "monospace";
+                                        // Rasio lebar karakter monospace (Consolas: 1126/2048 ≈ 0.5498)
+                                        let char_w = 15.0_f32 * 0.5498;
+                                        let cursor_pos = Self::clamp_char_boundary(
+                                            &draft_for_render,
+                                            self.lyrics_cursor,
+                                        );
+                                        let line_ranges = Self::line_byte_ranges(&draft_for_render);
+                                        let mut lines_col = div()
+                                            .relative()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .w_full()
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| {
+                                                        if let Ok(mut g) = lb_store.lock() {
+                                                            *g = Some(bounds);
+                                                        }
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            );
+                                        let sel_range = self.lyrics_selection_range();
+                                        for (line_idx, &(l_start, l_end)) in
+                                            line_ranges.iter().enumerate()
+                                        {
+                                            let line_str = &draft_for_render[l_start..l_end];
+                                            let has_cursor =
+                                                cursor_pos >= l_start && cursor_pos <= l_end;
+                                            let lb_click = lb_down_base.clone();
+
+                                            let mut row = div()
+                                                .id(SharedString::from(format!(
+                                                    "np-ly-line-{}",
+                                                    line_idx
+                                                )))
+                                                .w_full()
+                                                .min_h(px(24.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .font_family(mono_font)
+                                                .text_size(px(15.0))
+                                                .line_height(px(24.0))
+                                                .text_color(t.text)
+                                                .cursor_text()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this,
+                                                              ev: &MouseDownEvent,
+                                                              window,
+                                                              cx| {
+                                                            cx.stop_propagation();
+                                                            let ranges = Self::line_byte_ranges(
+                                                                &this.lyrics_draft,
+                                                            );
+                                                            if let Some(&(st, en)) =
+                                                                ranges.get(line_idx)
+                                                            {
+                                                                let target = if let Ok(g) =
+                                                                    lb_click.lock()
+                                                                {
+                                                                    if let Some(b) = *g {
+                                                                        let rel_x = (f32::from(
+                                                                            ev.position.x,
+                                                                        ) - f32::from(
+                                                                            b.origin.x,
+                                                                        ))
+                                                                        .max(0.0);
+                                                                        let col = (rel_x / char_w)
+                                                                            .round()
+                                                                            as usize;
+                                                                        let slice = &this
+                                                                            .lyrics_draft[st..en];
+                                                                        slice
+                                                                            .char_indices()
+                                                                            .nth(col)
+                                                                            .map(|(off, _)| {
+                                                                                st + off
+                                                                            })
+                                                                            .unwrap_or(en)
+                                                                    } else {
+                                                                        en
+                                                                    }
+                                                                } else {
+                                                                    en
+                                                                };
+                                                                let clamped =
+                                                                    Self::clamp_char_boundary(
+                                                                        &this.lyrics_draft,
+                                                                        target,
+                                                                    );
+                                                                this.lyrics_cursor = clamped;
+                                                                this.lyrics_sel_anchor =
+                                                                    Some(clamped);
+                                                                this.lyrics_selecting = true;
+                                                            }
+                                                            window.focus(
+                                                                &this.lyrics_edit_focus,
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                );
+
+                                            // Kumpulkan titik potong (0, len, seleksi, kursor)
+                                            let mut pts = vec![0usize, line_str.len()];
+                                            if let Some((ss, se)) = sel_range {
+                                                if se > l_start && ss < l_end {
+                                                    let s_rel = ss
+                                                        .saturating_sub(l_start)
+                                                        .min(line_str.len());
+                                                    let e_rel = se
+                                                        .saturating_sub(l_start)
+                                                        .min(line_str.len());
+                                                    pts.push(s_rel);
+                                                    pts.push(e_rel);
+                                                }
+                                            }
+                                            if has_cursor {
+                                                pts.push(
+                                                    (cursor_pos - l_start).min(line_str.len()),
+                                                );
+                                            }
+                                            pts.sort_unstable();
+                                            pts.dedup();
+
+                                            let line_sel_bg = sel_range
+                                                .map(|(ss, se)| ss < l_end && se > l_start)
+                                                .unwrap_or(false);
+                                            if line_str.is_empty() {
+                                                if has_cursor {
+                                                    row = row.child(
+                                                        div()
+                                                            .w(px(2.0))
+                                                            .h(px(18.0))
+                                                            .flex_shrink_0()
+                                                            .bg(if cursor_on {
+                                                                t.accent_teal
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            }),
+                                                    );
+                                                }
+                                                let blank_sel = sel_range
+                                                    .map(|(ss, se)| ss <= l_start && se > l_start)
+                                                    .unwrap_or(false);
+                                                row = row.child(
+                                                    div()
+                                                        .h(px(16.0))
+                                                        .w(if blank_sel {
+                                                            px(12.0)
+                                                        } else {
+                                                            px(1.0)
+                                                        })
+                                                        .when(blank_sel, |el| {
+                                                            el.bg(t.accent_teal_soft)
+                                                        }),
+                                                );
+                                            } else {
+                                                let caret_rel = if has_cursor {
+                                                    Some((cursor_pos - l_start).min(line_str.len()))
+                                                } else {
+                                                    None
+                                                };
+                                                for win in pts.windows(2) {
+                                                    let (a, b) = (win[0], win[1]);
+                                                    if caret_rel == Some(a) {
+                                                        row = row.child(
+                                                            div()
+                                                                .w(px(2.0))
+                                                                .h(px(18.0))
+                                                                .flex_shrink_0()
+                                                                .bg(if cursor_on {
+                                                                    t.accent_teal
+                                                                } else {
+                                                                    rgba(0x00000000)
+                                                                }),
+                                                        );
+                                                    }
+                                                    if b > a {
+                                                        let seg = &line_str[a..b];
+                                                        let seg_abs_s = l_start + a;
+                                                        let seg_abs_e = l_start + b;
+                                                        let is_sel = line_sel_bg
+                                                            && sel_range
+                                                                .map(|(ss, se)| {
+                                                                    seg_abs_s >= ss
+                                                                        && seg_abs_e <= se
+                                                                })
+                                                                .unwrap_or(false);
+                                                        if is_sel {
+                                                            row = row.child(
+                                                                div()
+                                                                    .bg(t.accent_teal_soft)
+                                                                    .text_color(t.text)
+                                                                    .child(seg.to_string()),
+                                                            );
+                                                        } else {
+                                                            row = row.child(seg.to_string());
+                                                        }
+                                                    }
+                                                }
+                                                if caret_rel == Some(line_str.len()) {
+                                                    row = row.child(
+                                                        div()
+                                                            .w(px(2.0))
+                                                            .h(px(18.0))
+                                                            .flex_shrink_0()
+                                                            .bg(if cursor_on {
+                                                                t.accent_teal
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            }),
+                                                    );
+                                                }
+                                            }
+                                            lines_col = lines_col.child(row);
+                                        }
+
+                                        el.child(
+                                            div().text_xs().text_color(t.text_dim).child(self.tr(
+                                                "Klik di huruf mana saja untuk pindah kursor • Panah gerak kursor • Ctrl+V tempel • Ctrl+S simpan • Esc batal",
+                                                "Click anywhere to move cursor • Arrows move cursor • Ctrl+V paste • Ctrl+S save • Esc cancel",
+                                            )),
+                                        )
+                                        .child(
+                                            // Wrapper menangkap scroll wheel agar halaman luar tidak ikut ter-scroll
+                                            div()
+                                                .w_full()
+                                                .on_scroll_wheel(|_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("np-lyrics-editor")
+                                                        .track_focus(&self.lyrics_edit_focus)
+                                                        .w_full()
+                                                        .min_h(px(220.0))
+                                                        .max_h(px(460.0))
+                                                        .p_4()
+                                                        .rounded_xl()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border_strong)
+                                                        .overflow_y_scroll()
+                                                        .cursor_text()
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                window.focus(
+                                                                    &this.lyrics_edit_focus,
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .on_key_down(cx.listener(
+                                                            move |this,
+                                                                  ev: &KeyDownEvent,
+                                                                  window,
+                                                                  cx| {
+                                                                let key =
+                                                                    ev.keystroke.key.as_str();
+                                                                let ctrl = ev
+                                                                    .keystroke
+                                                                    .modifiers
+                                                                    .control
+                                                                    || ev
+                                                                        .keystroke
+                                                                        .modifiers
+                                                                        .platform;
+                                                                let shift =
+                                                                    ev.keystroke.modifiers.shift;
+                                                                if ctrl
+                                                                    && key.eq_ignore_ascii_case("s")
+                                                                {
+                                                                    this.save_lyrics_edit(
+                                                                        &key_for_save,
+                                                                    );
+                                                                    window.focus(
+                                                                        &this.root_focus,
+                                                                        cx,
+                                                                    );
+                                                                } else if ctrl
+                                                                    && key.eq_ignore_ascii_case("a")
+                                                                {
+                                                                    this.lyrics_sel_anchor =
+                                                                        Some(0);
+                                                                    this.lyrics_cursor =
+                                                                        this.lyrics_draft.len();
+                                                                } else if ctrl
+                                                                    && key.eq_ignore_ascii_case("v")
+                                                                {
+                                                                    if let Some(item) =
+                                                                        cx.read_from_clipboard()
+                                                                    {
+                                                                        if let Some(text) =
+                                                                            item.text()
+                                                                        {
+                                                                            let cleaned = text
+                                                                                .replace(
+                                                                                    "\r\n", "\n",
+                                                                                )
+                                                                                .replace('\r', "\n");
+                                                                            this.lyrics_delete_selection();
+                                                                            let pos =
+                                                                                Self::clamp_char_boundary(
+                                                                                    &this
+                                                                                        .lyrics_draft,
+                                                                                    this.lyrics_cursor,
+                                                                                );
+                                                                            this.lyrics_draft
+                                                                                .insert_str(
+                                                                                    pos, &cleaned,
+                                                                                );
+                                                                            this.lyrics_cursor =
+                                                                                pos + cleaned.len();
+                                                                        }
+                                                                    }
+                                                                } else if ctrl
+                                                                    && key.eq_ignore_ascii_case("c")
+                                                                {
+                                                                    let to_copy = if let Some((
+                                                                        ss,
+                                                                        se,
+                                                                    )) =
+                                                                        this.lyrics_selection_range()
+                                                                    {
+                                                                        this.lyrics_draft[ss..se]
+                                                                            .to_string()
+                                                                    } else {
+                                                                        this.lyrics_draft.clone()
+                                                                    };
+                                                                    if !to_copy.is_empty() {
+                                                                        cx.write_to_clipboard(
+                                                                            gpui::ClipboardItem::new_string(
+                                                                                to_copy,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                } else if ctrl
+                                                                    && key.eq_ignore_ascii_case("x")
+                                                                {
+                                                                    if let Some((ss, se)) =
+                                                                        this.lyrics_selection_range()
+                                                                    {
+                                                                        let cut = this
+                                                                            .lyrics_draft[ss..se]
+                                                                            .to_string();
+                                                                        cx.write_to_clipboard(
+                                                                            gpui::ClipboardItem::new_string(
+                                                                                cut,
+                                                                            ),
+                                                                        );
+                                                                        this.lyrics_draft
+                                                                            .drain(ss..se);
+                                                                        this.lyrics_cursor = ss;
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    } else if !this
+                                                                        .lyrics_draft
+                                                                        .is_empty()
+                                                                    {
+                                                                        cx.write_to_clipboard(
+                                                                            gpui::ClipboardItem::new_string(
+                                                                                this.lyrics_draft
+                                                                                    .clone(),
+                                                                            ),
+                                                                        );
+                                                                        this.lyrics_draft.clear();
+                                                                        this.lyrics_cursor = 0;
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    }
+                                                                } else if ctrl && key == "backspace"
+                                                                {
+                                                                    this.lyrics_draft.clear();
+                                                                    this.lyrics_cursor = 0;
+                                                                    this.lyrics_sel_anchor = None;
+                                                                } else if key == "left" {
+                                                                    if shift {
+                                                                        if this
+                                                                            .lyrics_sel_anchor
+                                                                            .is_none()
+                                                                        {
+                                                                            this.lyrics_sel_anchor =
+                                                                                Some(
+                                                                                    this.lyrics_cursor,
+                                                                                );
+                                                                        }
+                                                                    } else {
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    }
+                                                                    this.lyrics_cursor =
+                                                                        Self::prev_char_boundary(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                        );
+                                                                } else if key == "right" {
+                                                                    if shift {
+                                                                        if this
+                                                                            .lyrics_sel_anchor
+                                                                            .is_none()
+                                                                        {
+                                                                            this.lyrics_sel_anchor =
+                                                                                Some(
+                                                                                    this.lyrics_cursor,
+                                                                                );
+                                                                        }
+                                                                    } else {
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    }
+                                                                    this.lyrics_cursor =
+                                                                        Self::next_char_boundary(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                        );
+                                                                } else if key == "up" {
+                                                                    if shift {
+                                                                        if this
+                                                                            .lyrics_sel_anchor
+                                                                            .is_none()
+                                                                        {
+                                                                            this.lyrics_sel_anchor =
+                                                                                Some(
+                                                                                    this.lyrics_cursor,
+                                                                                );
+                                                                        }
+                                                                    } else {
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    }
+                                                                    this.lyrics_cursor =
+                                                                        Self::cursor_move_vertical(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                            -1,
+                                                                        );
+                                                                } else if key == "down" {
+                                                                    if shift {
+                                                                        if this
+                                                                            .lyrics_sel_anchor
+                                                                            .is_none()
+                                                                        {
+                                                                            this.lyrics_sel_anchor =
+                                                                                Some(
+                                                                                    this.lyrics_cursor,
+                                                                                );
+                                                                        }
+                                                                    } else {
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    }
+                                                                    this.lyrics_cursor =
+                                                                        Self::cursor_move_vertical(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                            1,
+                                                                        );
+                                                                } else if key == "home" {
+                                                                    if shift {
+                                                                        if this
+                                                                            .lyrics_sel_anchor
+                                                                            .is_none()
+                                                                        {
+                                                                            this.lyrics_sel_anchor =
+                                                                                Some(
+                                                                                    this.lyrics_cursor,
+                                                                                );
+                                                                        }
+                                                                    } else {
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    }
+                                                                    let (st, _) =
+                                                                        Self::cursor_line_bounds(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                        );
+                                                                    this.lyrics_cursor = st;
+                                                                } else if key == "end" {
+                                                                    if shift {
+                                                                        if this
+                                                                            .lyrics_sel_anchor
+                                                                            .is_none()
+                                                                        {
+                                                                            this.lyrics_sel_anchor =
+                                                                                Some(
+                                                                                    this.lyrics_cursor,
+                                                                                );
+                                                                        }
+                                                                    } else {
+                                                                        this.lyrics_sel_anchor =
+                                                                            None;
+                                                                    }
+                                                                    let (_, en) =
+                                                                        Self::cursor_line_bounds(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                        );
+                                                                    this.lyrics_cursor = en;
+                                                                } else if key == "enter" {
+                                                                    this.lyrics_delete_selection();
+                                                                    let pos =
+                                                                        Self::clamp_char_boundary(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                        );
+                                                                    this.lyrics_draft
+                                                                        .insert(pos, '\n');
+                                                                    this.lyrics_cursor = pos + 1;
+                                                                } else if key == "backspace" {
+                                                                    if !this
+                                                                        .lyrics_delete_selection()
+                                                                    {
+                                                                        let pos =
+                                                                            Self::clamp_char_boundary(
+                                                                                &this.lyrics_draft,
+                                                                                this.lyrics_cursor,
+                                                                            );
+                                                                        if pos > 0 {
+                                                                            let prev =
+                                                                                Self::prev_char_boundary(
+                                                                                    &this
+                                                                                        .lyrics_draft,
+                                                                                    pos,
+                                                                                );
+                                                                            this.lyrics_draft
+                                                                                .drain(prev..pos);
+                                                                            this.lyrics_cursor =
+                                                                                prev;
+                                                                        }
+                                                                    }
+                                                                } else if key == "delete" {
+                                                                    if !this
+                                                                        .lyrics_delete_selection()
+                                                                    {
+                                                                        let pos =
+                                                                            Self::clamp_char_boundary(
+                                                                                &this.lyrics_draft,
+                                                                                this.lyrics_cursor,
+                                                                            );
+                                                                        if pos
+                                                                            < this
+                                                                                .lyrics_draft
+                                                                                .len()
+                                                                        {
+                                                                            let next =
+                                                                                Self::next_char_boundary(
+                                                                                    &this
+                                                                                        .lyrics_draft,
+                                                                                    pos,
+                                                                                );
+                                                                            this.lyrics_draft
+                                                                                .drain(pos..next);
+                                                                        }
+                                                                    }
+                                                                } else if key == "space"
+                                                                    && !ctrl
+                                                                    && !ev.keystroke.modifiers.alt
+                                                                {
+                                                                    this.lyrics_delete_selection();
+                                                                    let pos =
+                                                                        Self::clamp_char_boundary(
+                                                                            &this.lyrics_draft,
+                                                                            this.lyrics_cursor,
+                                                                        );
+                                                                    this.lyrics_draft
+                                                                        .insert(pos, ' ');
+                                                                    this.lyrics_cursor = pos + 1;
+                                                                } else if key == "escape" {
+                                                                    this.editing_lyrics = false;
+                                                                    this.lyrics_draft.clear();
+                                                                    this.lyrics_cursor = 0;
+                                                                    this.lyrics_sel_anchor = None;
+                                                                    this.lyrics_selecting = false;
+                                                                    window.focus(
+                                                                        &this.root_focus,
+                                                                        cx,
+                                                                    );
+                                                                } else if let Some(ch) =
+                                                                    ev.keystroke.key_char.as_deref()
+                                                                {
+                                                                    if !ctrl
+                                                                        && !ev
+                                                                            .keystroke
+                                                                            .modifiers
+                                                                            .alt
+                                                                    {
+                                                                        this.lyrics_delete_selection();
+                                                                        let pos =
+                                                                            Self::clamp_char_boundary(
+                                                                                &this.lyrics_draft,
+                                                                                this.lyrics_cursor,
+                                                                            );
+                                                                        this.lyrics_draft
+                                                                            .insert_str(pos, ch);
+                                                                        this.lyrics_cursor =
+                                                                            pos + ch.len();
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(lines_col),
+                                                ),
+                                        )
+                                    } else if !is_cur_lyrics {
+                                        el.child(
+                                            div()
+                                                .py_4()
+                                                .text_sm()
+                                                .text_color(t.text_dim)
+                                                .child(self.tr(
+                                                    "Klik \"Muat lirik\" untuk mencari lirik Romaji / alfabet lagu ini, atau \"Edit\" untuk menempel lirik sendiri.",
+                                                    "Click \"Load lyrics\" to fetch Romaji / alphabet lyrics for this track, or \"Edit\" to paste your own.",
+                                                )),
+                                        )
+                                    } else if self.lyrics_loading {
+                                        el.child(
+                                            div()
+                                                .py_4()
+                                                .text_sm()
+                                                .text_color(t.text_muted)
+                                                .child(self.tr(
+                                                    "Mencari lirik Romaji / alfabet...",
+                                                    "Searching Romaji / alphabet lyrics...",
+                                                )),
+                                        )
+                                    } else if let Some(data) = self.lyrics_data.as_ref() {
+                                        let mut list_col = div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .pt_2();
+                                        for line in &data.lines {
+                                            if line.text.trim().is_empty() {
+                                                list_col = list_col.child(div().h(px(14.0)));
+                                            } else {
+                                                list_col = list_col.child(
+                                                    div()
+                                                        .text_size(px(16.0))
+                                                        .line_height(px(26.0))
+                                                        .text_color(t.text_muted)
+                                                        .child(line.text.clone()),
+                                                );
+                                            }
+                                        }
+                                        el.child(list_col)
+                                    } else {
+                                        el.child(
+                                            div()
+                                                .py_4()
+                                                .text_sm()
+                                                .text_color(t.text_dim)
+                                                .child(self.tr(
+                                                    "Lirik Romaji / alfabet belum tersedia untuk lagu ini. Klik \"Edit\" untuk menambahkan lirik sendiri.",
+                                                    "Romaji / alphabet lyrics are not available for this track yet. Click \"Edit\" to add your own.",
+                                                )),
+                                        )
+                                    }
+                                })
+                        }),
                 )
                 .child(
                     div()
@@ -4621,45 +6014,84 @@ impl MvtApp {
                                 )
                                 .child(
                                     div()
-                                        .id("np-autoplay")
-                                        .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_full()
-                                        .text_xs()
-                                        .bg(if self.autoplay {
-                                            t.accent_teal_soft
-                                        } else {
-                                            t.bg_card
-                                        })
-                                        .border_1()
-                                        .border_color(if self.autoplay {
-                                            t.accent_teal
-                                        } else {
-                                            t.border
-                                        })
-                                        .text_color(if self.autoplay {
-                                            t.accent_teal
-                                        } else {
-                                            t.text_dim
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.autoplay = !this.autoplay;
-                                            cx.notify();
-                                        }))
-                                        .child(icon(
-                                            "icons/infinity.svg",
-                                            13.0,
-                                            if self.autoplay {
-                                                t.accent_teal
-                                            } else {
-                                                t.text_dim
+                                        .when(
+                                            self.queue.len() > 1
+                                                || (self.queue_index.is_none()
+                                                    && !self.queue.is_empty()),
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("np-q-clear")
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .text_xs()
+                                                        .bg(t.bg_card)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_color(t.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(rgba(0xf0309822))
+                                                                .border_color(rgba(0xf0309866))
+                                                                .text_color(t.accent_rose)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clear_queue_except_current();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(self.tr("Bersihkan", "Clear")),
+                                                )
                                             },
-                                        ))
-                                        .child("Auto"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("np-autoplay")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_full()
+                                                .text_xs()
+                                                .bg(if self.autoplay {
+                                                    t.accent_teal_soft
+                                                } else {
+                                                    t.bg_card
+                                                })
+                                                .border_1()
+                                                .border_color(if self.autoplay {
+                                                    t.accent_teal
+                                                } else {
+                                                    t.border
+                                                })
+                                                .text_color(if self.autoplay {
+                                                    t.accent_teal
+                                                } else {
+                                                    t.text_dim
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.autoplay = !this.autoplay;
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(
+                                                    "icons/infinity.svg",
+                                                    13.0,
+                                                    if self.autoplay {
+                                                        t.accent_teal
+                                                    } else {
+                                                        t.text_dim
+                                                    },
+                                                ))
+                                                .child("Auto"),
+                                        ),
                                 ),
                         )
                         .child(
@@ -4675,6 +6107,11 @@ impl MvtApp {
                                 .children(self.queue.iter().enumerate().map(|(i, q)| {
                                     let active = Some(i) == self.queue_index;
                                     let is_liked = self.liked_keys.contains(&q.track_key);
+                                    let is_dragging = self.queue_drag_from == Some(i);
+                                    let is_drop_above = self.queue_drag_from.is_some_and(|f| f > i)
+                                        && self.queue_drag_over == Some(i);
+                                    let is_drop_below = self.queue_drag_from.is_some_and(|f| f < i)
+                                        && self.queue_drag_over == Some(i);
                                     let tr_pl = q.clone();
                                     let tr_like = q.clone();
                                     let q_thumb =
@@ -4689,16 +6126,65 @@ impl MvtApp {
                                         } else {
                                             rgba(0x00000000)
                                         })
+                                        .when(is_dragging, |el| {
+                                            el.opacity(0.6)
+                                                .border_1()
+                                                .border_color(t.accent_teal)
+                                        })
+                                        .when(is_drop_above, |el| {
+                                            el.border_t_2().border_color(t.accent_teal)
+                                        })
+                                        .when(is_drop_below, |el| {
+                                            el.border_b_2().border_color(t.accent_teal)
+                                        })
                                         .hover(|s| s.bg(t.bg_card_hover))
                                         .flex()
                                         .items_center()
                                         .gap_2()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.queue_drag_from = Some(i);
+                                                this.queue_drag_over = Some(i);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                            if this.queue_drag_from.is_some()
+                                                && this.queue_drag_over != Some(i)
+                                            {
+                                                this.queue_drag_over = Some(i);
+                                                cx.notify();
+                                            }
+                                        }))
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let (Some(f), Some(to)) = (
+                                                this.queue_drag_from.take(),
+                                                this.queue_drag_over.take(),
+                                            ) {
+                                                if f != to {
+                                                    this.reorder_queue(f, to);
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
                                             this.queue_index = Some(i);
                                             let tr = this.queue[i].clone();
                                             this.start_play_track(tr);
                                             cx.notify();
                                         }))
+                                        .child(
+                                            div()
+                                                .w(px(12.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(t.text_dim)
+                                                .cursor_grab()
+                                                .child("⋮⋮"),
+                                        )
                                         .child(match q_thumb {
                                             Some(p) => img(p)
                                                 .w(px(38.0))
@@ -4783,6 +6269,36 @@ impl MvtApp {
                                                     if is_liked { t.accent_rose } else { t.text_dim },
                                                 )),
                                         )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("npq-rm-{}", i)))
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .w(px(24.0))
+                                                .h(px(24.0))
+                                                .rounded_lg()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(rgba(0xf0309826)))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.remove_from_queue(i);
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(
+                                                    "icons/close.svg",
+                                                    12.0,
+                                                    if active {
+                                                        t.accent_rose
+                                                    } else {
+                                                        t.text_dim
+                                                    },
+                                                )),
+                                        )
                                 })),
                         ),
                 ),
@@ -4816,7 +6332,11 @@ impl MvtApp {
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.text)
-                            .child(format!("ANTREAN ({})", self.queue.len())),
+                            .child(format!(
+                                "{} ({})",
+                                self.tr("ANTREAN", "QUEUE"),
+                                self.queue.len()
+                            )),
                     )
                     .child(
                         div()
@@ -4893,7 +6413,7 @@ impl MvtApp {
                                                 this.clear_queue_except_current();
                                                 cx.notify();
                                             }))
-                                            .child("Bersihkan"),
+                                            .child(self.tr("Bersihkan", "Clear")),
                                     )
                                 },
                             )
@@ -4926,7 +6446,10 @@ impl MvtApp {
                     .justify_center()
                     .text_xs()
                     .text_color(t.text_dim)
-                    .child("Belum ada lagu di antrean.")
+                    .child(self.tr(
+                        "Belum ada lagu di antrean.",
+                        "No tracks in queue yet.",
+                    ))
                     .into_any_element()
             } else {
                 div()
@@ -4940,6 +6463,11 @@ impl MvtApp {
                     .gap_1p5()
                     .children(self.queue.iter().enumerate().map(|(i, q)| {
                         let active = Some(i) == self.queue_index;
+                        let is_dragging = self.queue_drag_from == Some(i);
+                        let is_drop_above = self.queue_drag_from.is_some_and(|f| f > i)
+                            && self.queue_drag_over == Some(i);
+                        let is_drop_below = self.queue_drag_from.is_some_and(|f| f < i)
+                            && self.queue_drag_over == Some(i);
                         let q_thumb = self.thumbs.get_or_fetch(&q.thumbnail, self.thumb_cb());
                         div()
                             .id(SharedString::from(format!("sideq-{}", i)))
@@ -4957,17 +6485,64 @@ impl MvtApp {
                             } else {
                                 rgba(0x00000000)
                             })
+                            .when(is_dragging, |el| {
+                                el.opacity(0.6).border_color(t.accent_teal)
+                            })
+                            .when(is_drop_above, |el| {
+                                el.border_t_2().border_color(t.accent_teal)
+                            })
+                            .when(is_drop_below, |el| {
+                                el.border_b_2().border_color(t.accent_teal)
+                            })
                             .hover(|s| s.bg(t.bg_card_hover))
                             .flex()
                             .items_center()
                             .gap_2p5()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.queue_drag_from = Some(i);
+                                    this.queue_drag_over = Some(i);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.queue_drag_from.is_some()
+                                    && this.queue_drag_over != Some(i)
+                                {
+                                    this.queue_drag_over = Some(i);
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if let (Some(f), Some(to)) = (
+                                    this.queue_drag_from.take(),
+                                    this.queue_drag_over.take(),
+                                ) {
+                                    if f != to {
+                                        this.reorder_queue(f, to);
+                                        cx.notify();
+                                        return;
+                                    }
+                                }
                                 this.queue_index = Some(i);
                                 this.save_queue_state();
                                 let tr = this.queue[i].clone();
                                 this.start_play_track(tr);
                                 cx.notify();
                             }))
+                            .child(
+                                div()
+                                    .w(px(12.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .cursor_grab()
+                                    .child("⋮⋮"),
+                            )
                             .child(match q_thumb {
                                 Some(p) => img(p)
                                     .w(px(36.0))
@@ -5674,7 +7249,8 @@ impl Render for MvtApp {
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(t.text)
                         .child(format!(
-                            "Hasil Pencarian ({})",
+                            "{} ({})",
+                            self.tr("Hasil Pencarian", "Search Results"),
                             self.search_yt.len() + self.search_sp.len()
                         )),
                 );
@@ -5684,7 +7260,7 @@ impl Render for MvtApp {
                             .py_10()
                             .text_sm()
                             .text_color(t.text_muted)
-                            .child("Mencari lagu..."),
+                            .child(self.tr("Mencari lagu...", "Searching tracks...")),
                     );
                 } else {
                     for (i, tr) in self.search_yt.iter().enumerate() {
@@ -5857,6 +7433,7 @@ impl Render for MvtApp {
 
         let sb_move = self.seek_bounds.clone();
         let vb_move = self.vol_bounds.clone();
+        let lb_move = self.lyrics_editor_bounds.clone();
         window.set_rem_size(px(16.0 * self.zoom_level));
         let mut root = div()
             .relative()
@@ -5903,17 +7480,42 @@ impl Render for MvtApp {
                         return;
                     }
                 }
-                if key == "space"
-                    && !ev.keystroke.modifiers.control
+                if !ev.keystroke.modifiers.control
                     && !ev.keystroke.modifiers.alt
                     && !ev.keystroke.modifiers.platform
                 {
                     let typing_in_search = this.search_box_focused.load(Ordering::Relaxed);
                     let typing_in_settings = this.active_view == ActiveView::Settings;
                     let typing_in_modal = this.show_create_playlist;
-                    if !typing_in_search && !typing_in_settings && !typing_in_modal {
-                        this.toggle_play();
-                        cx.notify();
+                    let typing_in_lyrics = this.editing_lyrics;
+                    if !typing_in_search
+                        && !typing_in_settings
+                        && !typing_in_modal
+                        && !typing_in_lyrics
+                    {
+                        match key {
+                            "space" => {
+                                this.toggle_play();
+                                cx.notify();
+                            }
+                            "left" => {
+                                this.seek_relative(-5.0);
+                                cx.notify();
+                            }
+                            "right" => {
+                                this.seek_relative(5.0);
+                                cx.notify();
+                            }
+                            "up" => {
+                                this.adjust_volume(0.10);
+                                cx.notify();
+                            }
+                            "down" => {
+                                this.adjust_volume(-0.10);
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }))
@@ -5964,6 +7566,20 @@ impl Render for MvtApp {
                         }
                     }
                 }
+                if this.lyrics_selecting && this.editing_lyrics {
+                    if let Ok(g) = lb_move.lock() {
+                        if let Some(b) = *g {
+                            let rel_x = f32::from(ev.position.x) - f32::from(b.origin.x);
+                            let rel_y = f32::from(ev.position.y) - f32::from(b.origin.y);
+                            let next =
+                                Self::byte_pos_from_editor_xy(&this.lyrics_draft, rel_x, rel_y);
+                            if next != this.lyrics_cursor {
+                                this.lyrics_cursor = next;
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
             }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -5984,6 +7600,22 @@ impl Render for MvtApp {
                     if this.dragging_vol {
                         this.dragging_vol = false;
                         this.save_volume_state();
+                        changed = true;
+                    }
+                    if this.lyrics_selecting {
+                        this.lyrics_selecting = false;
+                        if this.lyrics_sel_anchor == Some(this.lyrics_cursor) {
+                            this.lyrics_sel_anchor = None;
+                        }
+                        changed = true;
+                    }
+                    if let (Some(from), Some(to)) = (
+                        this.queue_drag_from.take(),
+                        this.queue_drag_over.take(),
+                    ) {
+                        if from != to {
+                            this.reorder_queue(from, to);
+                        }
                         changed = true;
                     }
                     if changed {
@@ -6521,7 +8153,11 @@ impl Render for MvtApp {
                                                     .text_xs()
                                                     .text_color(t.text_dim)
                                                     .flex_shrink_0()
-                                                    .child(format!("{} lagu", pl_count)),
+                                                    .child(format!(
+                                                        "{} {}",
+                                                        pl_count,
+                                                        self.tr("lagu", "songs")
+                                                    )),
                                             )
                                     })),
                             )
