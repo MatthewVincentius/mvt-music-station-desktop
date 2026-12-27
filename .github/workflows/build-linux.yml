@@ -75,7 +75,15 @@ jobs:
           curl -L -sS -o appimagetool.AppImage "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x appimagetool.AppImage
           ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run "$APPDIR" "$OUT"
-          tar -czf "MVT-Music-Station-${VERSION}-linux-x86_64.tar.gz" -C "$APPDIR/usr/bin" mvt-music-station assets -C "$PWD/linux" mvt-music-station.desktop
+          mkdir -p "build-linux/tar-pkg"
+          cp target/release/mvt-music-station "build-linux/tar-pkg/mvt-music-station"
+          chmod +x "build-linux/tar-pkg/mvt-music-station"
+          cp -r assets "build-linux/tar-pkg/assets"
+          cp linux/mvt-music-station.desktop "build-linux/tar-pkg/mvt-music-station.desktop"
+          cp linux/install.sh "build-linux/tar-pkg/install.sh"
+          cp linux/uninstall.sh "build-linux/tar-pkg/uninstall.sh"
+          chmod +x "build-linux/tar-pkg/install.sh" "build-linux/tar-pkg/uninstall.sh"
+          tar -czf "MVT-Music-Station-${VERSION}-linux-x86_64.tar.gz" -C "build-linux/tar-pkg" .
 
       - name: Upload Linux Artifacts
         uses: actions/upload-artifact@v4
