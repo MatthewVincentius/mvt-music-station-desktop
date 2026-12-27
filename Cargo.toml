@@ -1,0 +1,34 @@
+[package]
+name = "mvt-music-station"
+version = "3.10.4"
+edition = "2021"
+description = "MVT Music Station — Pemutar musik desktop Native Rust + GPUI (tanpa WebView2, hemat RAM/GPU/CPU)"
+
+[[bin]]
+name = "mvt-music-station"
+path = "src/main.rs"
+
+[dependencies]
+# Native GPU-accelerated Rust UI (Win32 + DirectX + DirectWrite di Windows, tanpa Chromium/WebView2)
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+
+# Backend & database (sama dengan versi Tauri sehingga playlist/like/riwayat tetap terbawa)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+regex = "1"
+base64 = "0.22"
+sha1 = "0.10"
+urlencoding = "2.1"
+
+# Native Rust audio engine (M4A/AAC, MP3, FLAC, Vorbis, WAV via cpal + symphonia)
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

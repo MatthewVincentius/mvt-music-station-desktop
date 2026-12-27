@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+/installer/target/
+/installer/stage/
+/installer/payload.zip
+
+# Binaries & installers (melebihi batas 100MB GitHub)
+*.exe
+*.dll
+*.pdb
+*.AppImage
+/build-linux/
+/bin/*.exe
+
+# Separate Flutter repository
+/mvt-music-station-flutter/
+
+# Local runtime / user data / secrets
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+cookies.txt
+*cookies*.txt
+*.log
+.DS_Store
+Thumbs.db

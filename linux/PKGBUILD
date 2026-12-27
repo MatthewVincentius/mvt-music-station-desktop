@@ -1,0 +1,26 @@
+# Maintainer: Matthew Vincentius
+pkgname=mvt-music-station
+pkgver=3.10.4
+pkgrel=1
+pkgdesc="MVT Music Station — Pemutar musik desktop Native Rust + GPUI"
+arch=('x86_64')
+license=('custom')
+depends=('alsa-lib' 'libxkbcommon' 'wayland' 'vulkan-icd-loader' 'yt-dlp' 'ffmpeg')
+optdepends=('zenity: dialog pilih file cookies.txt (GNOME/GTK)'
+            'kdialog: dialog pilih file cookies.txt (KDE)')
+makedepends=('cargo' 'pkgconf')
+
+build() {
+    cd "$startdir/.."
+    cargo build --release --locked 2>/dev/null || cargo build --release
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 "target/release/mvt-music-station" "$pkgdir/usr/lib/mvt-music-station/mvt-music-station"
+    cp -r assets "$pkgdir/usr/lib/mvt-music-station/assets"
+    install -dm755 "$pkgdir/usr/bin"
+    ln -s /usr/lib/mvt-music-station/mvt-music-station "$pkgdir/usr/bin/mvt-music-station"
+    install -Dm644 "linux/mvt-music-station.desktop" "$pkgdir/usr/share/applications/mvt-music-station.desktop"
+    install -Dm644 "assets/mvt-icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/mvt-music-station.png"
+}

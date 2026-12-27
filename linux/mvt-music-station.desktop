@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=MVT Music Station
+Comment=Pemutar musik desktop Native Rust + GPUI
+Exec=mvt-music-station
+Icon=mvt-music-station
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Music;Player;
+StartupWMClass=mvt-music-station

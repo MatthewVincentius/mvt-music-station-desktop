@@ -1,0 +1,76 @@
+name: Build Linux (AppImage)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libxcb-xkb-dev \
+            libx11-xcb-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libssl-dev \
+            libfuse2t64 \
+            curl \
+            file
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package AppImage (Universal Linux)
+        run: |
+          chmod +x build-linux.sh
+          VERSION="$(grep '^version' Cargo.toml | head -n1 | cut -d '"' -f2)"
+          APPDIR="build-linux/MVT-Music-Station.AppDir"
+          OUT="MVT-Music-Station-${VERSION}-x86_64.AppImage"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          cp target/release/mvt-music-station "$APPDIR/usr/bin/mvt-music-station"
+          chmod +x "$APPDIR/usr/bin/mvt-music-station"
+          cp -r assets "$APPDIR/usr/bin/assets"
+          cp linux/mvt-music-station.desktop "$APPDIR/mvt-music-station.desktop"
+          cp linux/mvt-music-station.desktop "$APPDIR/usr/share/applications/mvt-music-station.desktop"
+          cp assets/mvt-icon.png "$APPDIR/mvt-music-station.png"
+          cp assets/mvt-icon.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/mvt-music-station.png"
+          cat > "$APPDIR/AppRun" << 'EOF'
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/mvt-music-station" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          curl -L -sS -o appimagetool.AppImage "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run "$APPDIR" "$OUT"
+          tar -czf "MVT-Music-Station-${VERSION}-linux-x86_64.tar.gz" -C "$APPDIR/usr/bin" mvt-music-station assets -C "$PWD/linux" mvt-music-station.desktop
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MVT-Music-Station-Linux
+          path: |
+            MVT-Music-Station-*-x86_64.AppImage
+            MVT-Music-Station-*-linux-x86_64.tar.gz
