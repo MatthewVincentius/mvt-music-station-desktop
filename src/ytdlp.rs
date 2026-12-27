@@ -252,7 +252,8 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
 
     let run_attempt = |cookie_path: Option<&PathBuf>,
                        player_client: Option<&str>,
-                       fmt: &str|
+                       fmt: Option<&str>,
+                       sort_spec: Option<&str>|
      -> Result<PathBuf, String> {
         remove_partial(&clean_vid);
         let mut cmd = Command::new(&ytdlp);
@@ -262,11 +263,13 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
         if let Some(pc) = player_client {
             cmd.args(["--extractor-args", &format!("youtube:player_client={}", pc)]);
         }
+        if let Some(f) = fmt {
+            cmd.args(["-f", f]);
+        }
+        if let Some(s) = sort_spec {
+            cmd.args(["-S", s]);
+        }
         cmd.args([
-            "-f",
-            fmt,
-            "-S",
-            "abr,asr",
             "--no-playlist",
             "--no-warnings",
             "--no-cache-dir",
@@ -302,10 +305,15 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if ext == "webm" || ext == "opus" || ext == "mp4" || ext == "mkv" {
-            let mp3 = transcode_to_mp3(&downloaded, &clean_vid)?;
-            let _ = std::fs::remove_file(&downloaded);
-            Ok(mp3)
+        // Konversi WebM/Opus/MP4/MKV/M4A ke MP3 agar terhindar dari panic init Symphonia di rodio 0.20.1
+        if matches!(ext.as_str(), "webm" | "opus" | "mp4" | "mkv" | "m4a" | "aac") {
+            if find_ffmpeg_path().is_some() {
+                let mp3 = transcode_to_mp3(&downloaded, &clean_vid)?;
+                let _ = std::fs::remove_file(&downloaded);
+                Ok(mp3)
+            } else {
+                Ok(downloaded)
+            }
         } else {
             Ok(downloaded)
         }
@@ -313,33 +321,40 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
 
     let fmt_primary = "140/bestaudio[ext=m4a][abr>=96]/bestaudio[ext=m4a]/bestaudio[ext=mp3]";
     let fmt_fallback = "251/bestaudio[acodec=opus]/140/bestaudio[ext=m4a]/bestaudio";
-    let fmt_any = "bestaudio/18/best";
+    let fmt_any = "ba*/b*/bestaudio/18/best";
 
     let mut last_err = String::new();
-    let attempts: Vec<(Option<&PathBuf>, Option<&str>, &str, u64)> = {
-        let mut v = vec![
-            (None, None, fmt_primary, 0),
-            (None, Some("android_vr,ios,web"), fmt_primary, 200),
-            (None, Some("tv,mweb"), fmt_fallback, 250),
-        ];
-        if let Some(cp) = cookies_opt {
-            v.push((Some(cp), None, fmt_fallback, 300));
-            v.push((Some(cp), Some("tv,mweb"), fmt_any, 350));
-        } else {
-            v.push((None, Some("android_vr,ios,web"), fmt_any, 300));
-            v.push((None, None, fmt_any, 350));
-        }
-        v
-    };
+    let mut attempts: Vec<(Option<&PathBuf>, Option<&str>, Option<&str>, Option<&str>, u64)> = vec![
+        (None, None, Some(fmt_primary), Some("abr,asr"), 0),
+        (None, Some("android_vr,ios,web"), Some(fmt_primary), Some("abr,asr"), 150),
+        (None, Some("mweb,tv_simply,web_safari"), Some(fmt_fallback), None, 200),
+        (None, None, Some(fmt_any), None, 200),
+    ];
+    if let Some(cp) = cookies_opt {
+        attempts.push((Some(cp), None, Some(fmt_fallback), None, 250));
+        attempts.push((Some(cp), Some("tv,web_safari"), Some(fmt_any), None, 250));
+        attempts.push((Some(cp), None, None, None, 250));
+    }
+    // Jaring pengaman terakhir tanpa cookies dan tanpa batasan format/sort
+    attempts.push((None, Some("android,ios"), Some(fmt_any), None, 250));
+    attempts.push((None, None, None, None, 250));
 
-    for (cookie_path, client, fmt, delay_ms) in attempts {
+    for (cookie_path, client, fmt, sort_spec, delay_ms) in attempts {
         if delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
-        match run_attempt(cookie_path, client, fmt) {
+        match run_attempt(cookie_path, client, fmt, sort_spec) {
             Ok(p) => return Ok(p),
             Err(e) => {
+                let lower = e.to_ascii_lowercase();
+                let is_permanent = lower.contains("video unavailable")
+                    || lower.contains("private video")
+                    || lower.contains("this video has been removed")
+                    || lower.contains("account associated with this video has been terminated");
                 last_err = e;
+                if is_permanent {
+                    break;
+                }
             }
         }
     }
