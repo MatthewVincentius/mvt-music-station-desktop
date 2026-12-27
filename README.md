@@ -1,6 +1,6 @@
 # MVT Music Station v3.0.0 — Native Rust + GPUI
 
-100% Native Rust + GPUI** tanpa Chromium/WebView2.
+**100% Native Rust + GPUI** tanpa Chromium/WebView2.
 
 ## Fitur Utama
 - **UI GPU Native (`gpui 0.3.0` + `gpui_platform 0.3.0`)**: Win32 + DirectX + DirectWrite, RAM sangat ringan, ~0% CPU/GPU saat diam.
@@ -20,5 +20,5 @@
 7. Arahkan path file cookies ke lokasi cookies yang tadi disimpan, bisa klik kanan langsung pada cookies nya lalu copy as path...contoh: (D:\Sound Bridge\cookies.txt)
 8. (Optional) masukan API Youtube/Spotify
 
-**NB**
+## NOTE
 API Youtube/Spotify dibatasi hanya 10k token (1x search = 100 token)
