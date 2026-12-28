@@ -546,6 +546,7 @@ pub async fn fetch_home_shelves_from_cookies(
                     shelves.push(YTMusicShelf {
                         title: "Baru Saja Diputar (Spotify)".into(),
                         items,
+                        is_compact: false,
                     });
                 }
             }
@@ -582,6 +583,7 @@ pub async fn fetch_home_shelves_from_cookies(
                     shelves.push(YTMusicShelf {
                         title: "Rekomendasi Teratas (Spotify)".into(),
                         items,
+                        is_compact: false,
                     });
                 }
             }
@@ -625,6 +627,7 @@ pub async fn fetch_home_shelves_from_cookies(
                     shelves.push(YTMusicShelf {
                         title: "Playlist Spotify Anda".into(),
                         items,
+                        is_compact: false,
                     });
                 }
             }

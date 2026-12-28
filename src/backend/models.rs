@@ -28,6 +28,8 @@ pub struct YTMusicShelfItem {
 pub struct YTMusicShelf {
     pub title: String,
     pub items: Vec<YTMusicShelfItem>,
+    #[serde(default)]
+    pub is_compact: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

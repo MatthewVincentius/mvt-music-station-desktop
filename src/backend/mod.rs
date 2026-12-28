@@ -1,4 +1,5 @@
 pub mod db;
+pub mod login_popup;
 pub mod lyrics;
 pub mod models;
 pub mod spotify;

@@ -208,6 +208,73 @@ enum AudioCmd {
     Stop,
     SetVolume(f32),
     Seek(f64),
+    SetOutputDevice(Option<String>),
+}
+
+/// Mengambil daftar nama perangkat output audio (speaker/headset) yang tersedia di sistem.
+pub fn list_output_devices() -> Vec<String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    let host = rodio::cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dev in devices {
+        if let Ok(name) = dev.name() {
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+    }
+    out
+}
+
+fn open_output_stream(
+    preferred: Option<&str>,
+) -> Result<(OutputStream, OutputStreamHandle), String> {
+    use rodio::cpal::traits::{DeviceTrait, HostTrait};
+    if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let host = rodio::cpal::default_host();
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                if let Ok(name) = dev.name() {
+                    if name.trim().eq_ignore_ascii_case(target) {
+                        match OutputStream::try_from_device(&dev) {
+                            Ok((st, hd)) => {
+                                log_audio(&format!(
+                                    "OutputStream opened on device: {}",
+                                    name.trim()
+                                ));
+                                return Ok((st, hd));
+                            }
+                            Err(e) => {
+                                log_audio(&format!(
+                                    "Gagal membuka device '{}': {}, fallback ke default",
+                                    target, e
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        log_audio(&format!(
+            "Device '{}' tidak ditemukan, fallback ke default sistem",
+            target
+        ));
+    }
+    match OutputStream::try_default() {
+        Ok((st, hd)) => {
+            log_audio("OutputStream::try_default() OK");
+            Ok((st, hd))
+        }
+        Err(e) => {
+            let msg = format!("Perangkat audio gagal dibuka: {}", e);
+            log_audio(&msg);
+            Err(msg)
+        }
+    }
 }
 
 /// Engine audio native Rust berbasis rodio + symphonia (tanpa browser/WebView2).
@@ -237,28 +304,20 @@ impl AudioEngine {
             let mut pos_base = 0.0f64;
             let mut track_dur = 0.0f64;
             let mut started_at: Option<Instant> = None;
-            let mut current_vol: f32;
+            let mut current_vol: f32 = 0.8;
+            let mut preferred_device: Option<String> = None;
+            let mut current_path: Option<PathBuf> = None;
 
             let ensure_stream = |s: &mut Option<OutputStream>,
-                                 h: &mut Option<OutputStreamHandle>|
+                                 h: &mut Option<OutputStreamHandle>,
+                                 pref: Option<&str>|
              -> Result<(), String> {
                 if h.is_none() {
-                    match OutputStream::try_default() {
-                        Ok((st, hd)) => {
-                            log_audio("OutputStream::try_default() OK");
-                            *s = Some(st);
-                            *h = Some(hd);
-                            Ok(())
-                        }
-                        Err(e) => {
-                            let msg = format!("Perangkat audio Windows gagal dibuka: {}", e);
-                            log_audio(&msg);
-                            Err(msg)
-                        }
-                    }
-                } else {
-                    Ok(())
+                    let (st, hd) = open_output_stream(pref)?;
+                    *s = Some(st);
+                    *h = Some(hd);
                 }
+                Ok(())
             };
 
             let try_open_decoder = |path: &PathBuf| -> Result<Decoder<BufReader<File>>, String> {
@@ -298,7 +357,11 @@ impl AudioEngine {
                             if let Some(old) = sink.take() {
                                 old.stop();
                             }
-                            if let Err(err) = ensure_stream(&mut _stream, &mut handle) {
+                            if let Err(err) = ensure_stream(
+                                &mut _stream,
+                                &mut handle,
+                                preferred_device.as_deref(),
+                            ) {
                                 let mut g = snap_bg.lock().unwrap();
                                 g.is_playing = false;
                                 g.pending_start = false;
@@ -308,6 +371,7 @@ impl AudioEngine {
                             let hd = handle.as_ref().unwrap();
 
                             // Coba decode langsung; jika gagal (mis. M4A DASH), otomatis transcode ke MP3 via ffmpeg!
+                            let mut active_path = path.clone();
                             let decode_res = match try_open_decoder(&path) {
                                 Ok(dec) => Ok(dec),
                                 Err(first_err) => {
@@ -327,6 +391,7 @@ impl AudioEngine {
                                                     "Transcode MP3 OK -> {}",
                                                     mp3_path.display()
                                                 ));
+                                                active_path = mp3_path.clone();
                                                 try_open_decoder(&mp3_path)
                                             }
                                             Err(conv_err) => {
@@ -340,6 +405,7 @@ impl AudioEngine {
                                     }
                                 }
                             };
+                            current_path = Some(active_path);
 
                             match decode_res {
                                 Ok(source) => {
@@ -425,6 +491,7 @@ impl AudioEngine {
                             tap_bg.clear();
                             playing = false;
                             has_track = false;
+                            current_path = None;
                             pos_base = 0.0;
                             track_dur = 0.0;
                             started_at = None;
@@ -465,6 +532,111 @@ impl AudioEngine {
                                     Err(payload) => {
                                         let detail = crate::logger::panic_payload_to_string(payload.as_ref());
                                         log_audio(&format!("Seek panic at {:.1}s: {}", clamped, detail));
+                                    }
+                                }
+                            }
+                        }
+                        AudioCmd::SetOutputDevice(new_dev) => {
+                            let cleaned = new_dev
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            log_audio(&format!(
+                                "SetOutputDevice -> {}",
+                                cleaned.as_deref().unwrap_or("<default>")
+                            ));
+                            let was_playing = playing;
+                            let resume_pos = if was_playing {
+                                pos_base + started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0)
+                            } else {
+                                pos_base
+                            };
+                            if let Some(old_sink) = sink.take() {
+                                old_sink.stop();
+                            }
+                            handle = None;
+                            _stream = None;
+                            preferred_device = cleaned;
+
+                            if has_track {
+                                if let Some(ref p) = current_path.clone() {
+                                    match ensure_stream(
+                                        &mut _stream,
+                                        &mut handle,
+                                        preferred_device.as_deref(),
+                                    ) {
+                                        Ok(()) => {
+                                            let hd = handle.as_ref().unwrap();
+                                            match try_open_decoder(p) {
+                                                Ok(source) => {
+                                                    match Sink::try_new(hd) {
+                                                        Ok(new_sink) => {
+                                                            new_sink.set_volume(current_vol);
+                                                            new_sink.append(TapSource::new(
+                                                                source,
+                                                                tap_bg.clone(),
+                                                            ));
+                                                            if resume_pos > 0.2 {
+                                                                let target = Duration::from_secs_f64(
+                                                                    if track_dur > 0.0 {
+                                                                        resume_pos.clamp(
+                                                                            0.0,
+                                                                            (track_dur - 0.5).max(0.0),
+                                                                        )
+                                                                    } else {
+                                                                        resume_pos
+                                                                    },
+                                                                );
+                                                                let _ = catch_unwind(AssertUnwindSafe(
+                                                                    || new_sink.try_seek(target),
+                                                                ));
+                                                            }
+                                                            if was_playing {
+                                                                new_sink.play();
+                                                                started_at = Some(Instant::now());
+                                                            } else {
+                                                                new_sink.pause();
+                                                                started_at = None;
+                                                            }
+                                                            pos_base = resume_pos;
+                                                            playing = was_playing;
+                                                            sink = Some(new_sink);
+                                                            let mut g = snap_bg.lock().unwrap();
+                                                            g.is_playing = was_playing;
+                                                            g.position_sec = resume_pos;
+                                                            g.error = None;
+                                                        }
+                                                        Err(e) => {
+                                                            let msg = format!(
+                                                                "Gagal membuat audio sink di output baru: {}",
+                                                                e
+                                                            );
+                                                            log_audio(&msg);
+                                                            let mut g = snap_bg.lock().unwrap();
+                                                            g.is_playing = false;
+                                                            g.error = Some(msg);
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    log_audio(&format!(
+                                                        "Gagal membuka ulang audio saat ganti output: {}",
+                                                        e
+                                                    ));
+                                                    playing = false;
+                                                    started_at = None;
+                                                    let mut g = snap_bg.lock().unwrap();
+                                                    g.is_playing = false;
+                                                    g.error = Some(e);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            playing = false;
+                                            started_at = None;
+                                            let mut g = snap_bg.lock().unwrap();
+                                            g.is_playing = false;
+                                            g.error = Some(e);
+                                        }
                                     }
                                 }
                             }
@@ -548,6 +720,10 @@ impl AudioEngine {
 
     pub fn seek(&self, sec: f64) {
         let _ = self.tx.send(AudioCmd::Seek(sec));
+    }
+
+    pub fn set_output_device(&self, device: Option<String>) {
+        let _ = self.tx.send(AudioCmd::SetOutputDevice(device));
     }
 
     pub fn snapshot(&self) -> AudioSnapshot {

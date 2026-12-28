@@ -16,7 +16,7 @@ use std::time::Duration;
 use zip::ZipArchive;
 
 const APP_NAME: &str = "MVT Music Station";
-const APP_VERSION: &str = "3.10.14";
+const APP_VERSION: &str = "3.10.22";
 const APP_DIR_NAME: &str = "MVTMusicStation";
 const APP_EXE_NAME: &str = "mvt-music-station.exe";
 const UNINSTALL_REG_KEY: &str =
@@ -825,7 +825,7 @@ fn main() {
         return;
     }
 
-    log_setup("=== Starting MVT Music Station Setup v3.10.14 ===");
+    log_setup("=== Starting MVT Music Station Setup v3.10.21 ===");
 
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)

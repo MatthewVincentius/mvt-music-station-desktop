@@ -248,6 +248,8 @@ enum AppEvent {
     },
     CookiesPicked(String),
     SpCookiesPicked(String),
+    YtmLoginDone(Result<String, String>),
+    SpLoginDone(Result<String, String>),
     ThumbReady,
     Toast(String, bool),
     TrayTogglePlay,
@@ -292,6 +294,8 @@ pub struct MvtApp {
     settings_focus: FocusHandle,
     picking_cookies: bool,
     picking_sp_cookies: bool,
+    logging_in_ytm: bool,
+    logging_in_sp: bool,
 
     show_create_playlist: bool,
     add_to_playlist_track: Option<Track>,
@@ -368,6 +372,11 @@ pub struct MvtApp {
     theme_id: String,
     zoom_level: f32,
     lang: String,
+    audio_output_device: String,
+    audio_output_devices: Vec<String>,
+    ytm_history_sync: bool,
+    ytm_reported_track: String,
+    home_expanded_shelves: HashSet<usize>,
 }
 
 impl MvtApp {
@@ -434,8 +443,19 @@ impl MvtApp {
             .map(|t| t.duration_sec as f64)
             .unwrap_or(0.0);
         let restored_unloaded = last_queue_index.is_some();
+        let audio_output_device = db::get_setting(&conn, "AUDIO_OUTPUT_DEVICE").trim().to_string();
+        let audio_output_devices = crate::audio::list_output_devices();
+        let ytm_hist_raw = db::get_setting(&conn, "YTM_HISTORY_SYNC");
+        let ytm_history_sync = if ytm_hist_raw.trim().is_empty() {
+            true
+        } else {
+            ytm_hist_raw.trim() != "0" && !ytm_hist_raw.trim().eq_ignore_ascii_case("false")
+        };
         let audio = Arc::new(AudioEngine::new());
         audio.set_volume(if last_muted { 0.0 } else { last_volume });
+        if !audio_output_device.is_empty() {
+            audio.set_output_device(Some(audio_output_device.clone()));
+        }
 
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
@@ -467,6 +487,8 @@ impl MvtApp {
             settings_focus: cx.focus_handle(),
             picking_cookies: false,
             picking_sp_cookies: false,
+            logging_in_ytm: false,
+            logging_in_sp: false,
             show_create_playlist: false,
             add_to_playlist_track: None,
             new_pl_name: String::new(),
@@ -540,6 +562,11 @@ impl MvtApp {
             theme_id,
             zoom_level,
             lang,
+            audio_output_device,
+            audio_output_devices,
+            ytm_history_sync,
+            ytm_reported_track: String::new(),
+            home_expanded_shelves: HashSet::new(),
         };
 
         app.spawn_load_home();
@@ -725,6 +752,7 @@ impl MvtApp {
             dirty = true;
             match ev {
                 AppEvent::HomeLoaded(data, ytm_ok, sp_ok) => {
+                    self.home_expanded_shelves.clear();
                     self.home_loading = false;
                     self.ytm_synced = ytm_ok;
                     self.sp_synced = sp_ok;
@@ -757,6 +785,7 @@ impl MvtApp {
                     self.current_sec = 0.0;
                     self.current_dur = track.duration_sec as f64;
                     self.last_sec_int = 0;
+                    self.ytm_reported_track.clear();
 
                     if let Ok(conn) = self.db.lock() {
                         let _ = conn.execute(
@@ -896,6 +925,57 @@ impl MvtApp {
                         self.settings_sp_cookies_draft = path;
                     }
                 }
+                AppEvent::YtmLoginDone(res) => {
+                    self.logging_in_ytm = false;
+                    match res {
+                        Ok(path) => {
+                            self.settings_cookies_draft = path.clone();
+                            self.cookies_path = path.clone();
+                            let (found, has_sap, resolved) = Self::inspect_cookies(&path);
+                            self.cookies_found = found;
+                            self.cookies_has_sapisid = has_sap;
+                            self.cookies_path = resolved.clone();
+                            self.settings_cookies_draft = resolved.clone();
+                            if let Ok(conn) = self.db.lock() {
+                                let _ = db::set_setting(&conn, "YOUTUBE_COOKIES_PATH", &resolved);
+                            }
+                            self.set_toast(
+                                self.tr(
+                                    "Login YouTube Music berhasil! Cookies disimpan otomatis.",
+                                    "YouTube Music login succeeded! Cookies saved automatically.",
+                                ),
+                                false,
+                            );
+                            self.spawn_load_home();
+                        }
+                        Err(e) => {
+                            self.set_toast(e, true);
+                        }
+                    }
+                }
+                AppEvent::SpLoginDone(res) => {
+                    self.logging_in_sp = false;
+                    match res {
+                        Ok(path) => {
+                            self.settings_sp_cookies_draft = path.clone();
+                            self.sp_cookies_path = path.clone();
+                            if let Ok(conn) = self.db.lock() {
+                                let _ = db::set_setting(&conn, "SPOTIFY_COOKIES_PATH", &path);
+                            }
+                            self.set_toast(
+                                self.tr(
+                                    "Login Spotify berhasil! Cookies disimpan otomatis.",
+                                    "Spotify login succeeded! Cookies saved automatically.",
+                                ),
+                                false,
+                            );
+                            self.spawn_load_home();
+                        }
+                        Err(e) => {
+                            self.set_toast(e, true);
+                        }
+                    }
+                }
                 AppEvent::ThumbReady => {}
                 AppEvent::Toast(msg, is_err) => {
                     self.set_toast(msg, is_err);
@@ -932,6 +1012,31 @@ impl MvtApp {
         {
             self.last_sec_int = sec_int;
             self.current_sec = snap.position_sec;
+            if self.ytm_history_sync
+                && self.cookies_found
+                && self.cookies_has_sapisid
+                && self.is_playing
+                && sec_int >= 15
+            {
+                if let Some(vid) = self
+                    .queue_index
+                    .and_then(|i| self.queue.get(i))
+                    .and_then(|t| t.youtube_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    if self.ytm_reported_track != vid {
+                        self.ytm_reported_track = vid.clone();
+                        let http = self.http.clone();
+                        let cp = PathBuf::from(&self.cookies_path);
+                        let played = snap.position_sec;
+                        let dur = self.current_dur;
+                        tokio_rt().spawn(async move {
+                            let _ = ytmusic::report_playback_history(&http, &cp, &vid, played, dur)
+                                .await;
+                        });
+                    }
+                }
+            }
             dirty = true;
         }
         if snap.finished && !snap.pending_start {
@@ -1040,6 +1145,55 @@ impl MvtApp {
         })
     }
 
+    fn refresh_audio_output_devices(&mut self) {
+        self.audio_output_devices = crate::audio::list_output_devices();
+    }
+
+    fn set_audio_output_device(&mut self, device: String) {
+        let trimmed = device.trim().to_string();
+        self.audio_output_device = trimmed.clone();
+        if let Ok(conn) = self.db.lock() {
+            let _ = db::set_setting(&conn, "AUDIO_OUTPUT_DEVICE", &trimmed);
+        }
+        let target = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.clone())
+        };
+        self.audio.set_output_device(target);
+        let msg = if trimmed.is_empty() {
+            self.tr(
+                "Output audio diatur ke Default Sistem.",
+                "Audio output set to System Default.",
+            )
+            .to_string()
+        } else if self.lang == "en" {
+            format!("Audio output switched to: {}", trimmed)
+        } else {
+            format!("Output audio dipindah ke: {}", trimmed)
+        };
+        self.set_toast(msg, false);
+    }
+
+    fn set_ytm_history_sync(&mut self, enabled: bool) {
+        self.ytm_history_sync = enabled;
+        if let Ok(conn) = self.db.lock() {
+            let _ = db::set_setting(&conn, "YTM_HISTORY_SYNC", if enabled { "1" } else { "0" });
+        }
+        let msg = if enabled {
+            self.tr(
+                "Sync Riwayat YouTube Music diaktifkan.",
+                "YouTube Music History Sync enabled.",
+            )
+        } else {
+            self.tr(
+                "Sync Riwayat YouTube Music dinonaktifkan.",
+                "YouTube Music History Sync disabled.",
+            )
+        };
+        self.set_toast(msg, false);
+    }
+
     fn open_settings(&mut self) {
         self.settings_cookies_draft = self.cookies_path.clone();
         self.settings_sp_cookies_draft = self.sp_cookies_path.clone();
@@ -1047,6 +1201,7 @@ impl MvtApp {
         self.settings_sp_id_draft = self.sp_id.clone();
         self.settings_sp_secret_draft.clear();
         self.settings_active_field = SettingsField::Cookies;
+        self.refresh_audio_output_devices();
         self.navigate_to(ActiveView::Settings);
     }
 
@@ -1079,6 +1234,50 @@ impl MvtApp {
         std::thread::spawn(move || {
             let picked = open_cookies_file_dialog(&init_dir).unwrap_or_default();
             let _ = tx.send(AppEvent::SpCookiesPicked(picked));
+        });
+    }
+
+    fn start_ytm_login(&mut self) {
+        if self.logging_in_ytm {
+            return;
+        }
+        self.logging_in_ytm = true;
+        self.set_toast(
+            self.tr(
+                "Membuka jendela login YouTube Music... Jendela akan tertutup otomatis setelah login.",
+                "Opening YouTube Music login popup... It will close automatically after login.",
+            ),
+            false,
+        );
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::backend::login_popup::run_login_popup(
+                crate::backend::login_popup::LoginTarget::YouTubeMusic,
+            )
+            .map(|p| p.to_string_lossy().to_string());
+            let _ = tx.send(AppEvent::YtmLoginDone(res));
+        });
+    }
+
+    fn start_sp_login(&mut self) {
+        if self.logging_in_sp {
+            return;
+        }
+        self.logging_in_sp = true;
+        self.set_toast(
+            self.tr(
+                "Membuka jendela login Spotify... Jendela akan tertutup otomatis setelah login.",
+                "Opening Spotify login popup... It will close automatically after login.",
+            ),
+            false,
+        );
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = crate::backend::login_popup::run_login_popup(
+                crate::backend::login_popup::LoginTarget::Spotify,
+            )
+            .map(|p| p.to_string_lossy().to_string());
+            let _ = tx.send(AppEvent::SpLoginDone(res));
         });
     }
 
@@ -2500,7 +2699,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v3.10.14")),
+                            .child(div().text_color(t.text_muted).child("v3.10.22")),
                     ),
             )
     }
@@ -3463,102 +3662,208 @@ impl MvtApp {
             if !hd.shelves.is_empty() {
                 for (s_idx, shelf) in hd.shelves.iter().enumerate() {
                     let items = shelf.items.clone();
-                    let mut rows_el = div().w_full().min_w(px(0.0)).flex().flex_col().gap_4();
+                    let total_items = shelf.items.len();
+                    let is_expanded = self.home_expanded_shelves.contains(&s_idx);
+                    let visible_items = if is_expanded {
+                        &shelf.items[..]
+                    } else {
+                        &shelf.items[..total_items.min(6)]
+                    };
+                    let has_more = total_items > 6;
+                    let mut rows_el = if shelf.is_compact {
+                        div().w_full().min_w(px(0.0)).flex().flex_col().gap_2()
+                    } else {
+                        div().w_full().min_w(px(0.0)).flex().flex_col().gap_4()
+                    };
 
-                    for (r_idx, chunk) in shelf.items.chunks(6).enumerate() {
-                        let mut row = div().w_full().min_w(px(0.0)).flex().gap_4();
-                        for (c_idx, item) in chunk.iter().enumerate() {
-                            let i_idx = r_idx * 6 + c_idx;
-                            let it = item.clone();
-                            let all = items.clone();
-                            let thumb_path = self
-                                .thumbs
-                                .get_or_fetch(&item.thumbnail, self.thumb_cb());
-                            row = row.child(
-                                div()
-                                    .id(SharedString::from(format!("sh-{}-{}", s_idx, i_idx)))
-                                    .cursor_pointer()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .h(px(184.0))
-                                    .p_2()
-                                    .rounded_2xl()
-                                    .overflow_hidden()
-                                    .bg(linear_gradient(
-                                        160.0,
-                                        linear_color_stop(rgba(0xffffff0d), 0.0),
-                                        linear_color_stop(rgba(0x101022aa), 1.0),
-                                    ))
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .hover(|s| {
-                                        s.bg(t.bg_card_hover).border_color(rgba(0xf0309877))
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_shelf_item(&it, &all);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .h(px(116.0))
-                                            .flex_shrink_0()
-                                            .rounded_xl()
-                                            .overflow_hidden()
-                                            .bg(rgba(0x07070eff))
-                                            .child(match thumb_path {
-                                                Some(p) => img(p)
-                                                    .size_full()
-                                                    .rounded_xl()
-                                                    .object_fit(ObjectFit::Cover)
-                                                    .into_any_element(),
-                                                None => div()
-                                                    .size_full()
-                                                    .rounded_xl()
-                                                    .bg(t.bg_surface)
-                                                    .into_any_element(),
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(t.text)
-                                                    .truncate()
-                                                    .child(item.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(t.text_dim)
-                                                    .truncate()
-                                                    .child(item.subtitle.clone()),
-                                            ),
-                                    ),
-                            );
+                    if shelf.is_compact {
+                        // Gaya daftar lagu kompak ala YouTube Music (3 kolom, thumbnail kecil di kiri)
+                        for (r_idx, chunk) in visible_items.chunks(3).enumerate() {
+                            let mut row = div().w_full().min_w(px(0.0)).flex().gap_3();
+                            for (c_idx, item) in chunk.iter().enumerate() {
+                                let i_idx = r_idx * 3 + c_idx;
+                                let it = item.clone();
+                                let all = items.clone();
+                                let thumb_path = self
+                                    .thumbs
+                                    .get_or_fetch(&item.thumbnail, self.thumb_cb());
+                                row = row.child(
+                                    div()
+                                        .id(SharedString::from(format!("shc-{}-{}", s_idx, i_idx)))
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .p_2()
+                                        .rounded_xl()
+                                        .overflow_hidden()
+                                        .bg(rgba(0xffffff06))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff08))
+                                        .hover(|s| {
+                                            s.bg(t.bg_card_hover).border_color(rgba(0xf0309855))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_shelf_item(&it, &all);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(48.0))
+                                                .h(px(48.0))
+                                                .flex_shrink_0()
+                                                .rounded_lg()
+                                                .overflow_hidden()
+                                                .bg(rgba(0x07070eff))
+                                                .child(match thumb_path {
+                                                    Some(p) => img(p)
+                                                        .size_full()
+                                                        .rounded_lg()
+                                                        .object_fit(ObjectFit::Cover)
+                                                        .into_any_element(),
+                                                    None => div()
+                                                        .size_full()
+                                                        .rounded_lg()
+                                                        .bg(t.bg_surface)
+                                                        .into_any_element(),
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(t.text)
+                                                        .truncate()
+                                                        .child(item.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(t.text_dim)
+                                                        .truncate()
+                                                        .child(item.subtitle.clone()),
+                                                ),
+                                        ),
+                                );
+                            }
+                            for _ in chunk.len()..3 {
+                                row = row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .p_2()
+                                        .border_1()
+                                        .border_color(rgba(0x00000000)),
+                                );
+                            }
+                            rows_el = rows_el.child(row);
                         }
-                        for _ in chunk.len()..6 {
-                            row = row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .p_2()
-                                    .border_1()
-                                    .border_color(rgba(0x00000000)),
-                            );
+                    } else {
+                        for (r_idx, chunk) in visible_items.chunks(6).enumerate() {
+                            let mut row = div().w_full().min_w(px(0.0)).flex().gap_4();
+                            for (c_idx, item) in chunk.iter().enumerate() {
+                                let i_idx = r_idx * 6 + c_idx;
+                                let it = item.clone();
+                                let all = items.clone();
+                                let thumb_path = self
+                                    .thumbs
+                                    .get_or_fetch(&item.thumbnail, self.thumb_cb());
+                                row = row.child(
+                                    div()
+                                        .id(SharedString::from(format!("sh-{}-{}", s_idx, i_idx)))
+                                        .cursor_pointer()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .h(px(184.0))
+                                        .p_2()
+                                        .rounded_2xl()
+                                        .overflow_hidden()
+                                        .bg(linear_gradient(
+                                            160.0,
+                                            linear_color_stop(rgba(0xffffff0d), 0.0),
+                                            linear_color_stop(rgba(0x101022aa), 1.0),
+                                        ))
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .hover(|s| {
+                                            s.bg(t.bg_card_hover).border_color(rgba(0xf0309877))
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_shelf_item(&it, &all);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(116.0))
+                                                .flex_shrink_0()
+                                                .rounded_xl()
+                                                .overflow_hidden()
+                                                .bg(rgba(0x07070eff))
+                                                .child(match thumb_path {
+                                                    Some(p) => img(p)
+                                                        .size_full()
+                                                        .rounded_xl()
+                                                        .object_fit(ObjectFit::Cover)
+                                                        .into_any_element(),
+                                                    None => div()
+                                                        .size_full()
+                                                        .rounded_xl()
+                                                        .bg(t.bg_surface)
+                                                        .into_any_element(),
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(t.text)
+                                                        .truncate()
+                                                        .child(item.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(t.text_dim)
+                                                        .truncate()
+                                                        .child(item.subtitle.clone()),
+                                                ),
+                                        ),
+                                );
+                            }
+                            for _ in chunk.len()..6 {
+                                row = row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .p_2()
+                                        .border_1()
+                                        .border_color(rgba(0x00000000)),
+                                );
+                            }
+                            rows_el = rows_el.child(row);
                         }
-                        rows_el = rows_el.child(row);
                     }
 
                     container = container.child(
@@ -3609,7 +3914,10 @@ impl MvtApp {
                                                             "pilihan cepat" => "Quick picks".to_string(),
                                                             "mix untuk anda" => "Mixed for you".to_string(),
                                                             "rekomendasi untuk anda" => "Recommended for you".to_string(),
+                                                            "video musik untuk anda" => "Music videos for you".to_string(),
                                                             "video musik yang disarankan" => "Recommended music videos".to_string(),
+                                                            "cover dan remix" => "Covers and remixes".to_string(),
+                                                            "mix lagu" => "Song mix".to_string(),
                                                             "album untuk anda" | "album rekomendasi" => "Recommended albums".to_string(),
                                                             "rilis baru" => "New releases".to_string(),
                                                             "playlist pilihan" => "Featured playlists".to_string(),
@@ -3625,15 +3933,72 @@ impl MvtApp {
                                     )
                                     .child(
                                         div()
-                                            .px_2p5()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(t.bg_card)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_xs()
-                                            .text_color(t.text_muted)
-                                            .child(format!("{} item", shelf.items.len())),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(has_more, |el| {
+                                                let toggle_idx = s_idx;
+                                                let btn_label = if is_expanded {
+                                                    self.tr("Show less ▴", "Show less ▴")
+                                                } else {
+                                                    self.tr("Show more ▾", "Show more ▾")
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "sh-toggle-{}",
+                                                            s_idx
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .bg(if is_expanded {
+                                                            rgba(0x14b8a626)
+                                                        } else {
+                                                            t.bg_card
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_expanded {
+                                                            t.accent_teal
+                                                        } else {
+                                                            t.border_strong
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(if is_expanded {
+                                                            t.accent_teal
+                                                        } else {
+                                                            t.text
+                                                        })
+                                                        .hover(|s| s.bg(t.bg_card_hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this
+                                                                    .home_expanded_shelves
+                                                                    .remove(&toggle_idx)
+                                                                {
+                                                                    this.home_expanded_shelves
+                                                                        .insert(toggle_idx);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(btn_label),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(t.bg_card)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_xs()
+                                                    .text_color(t.text_muted)
+                                                    .child(format!("{} item", total_items)),
+                                            ),
                                     ),
                             )
                             .child(rows_el),
@@ -3912,6 +4277,350 @@ impl MvtApp {
                     ),
             )
             .child({
+                let active_dev = self.audio_output_device.clone();
+                let devices = self.audio_output_devices.clone();
+                let is_default = active_dev.trim().is_empty();
+                let saved_missing = !is_default
+                    && !devices
+                        .iter()
+                        .any(|d| d.trim().eq_ignore_ascii_case(active_dev.trim()));
+
+                div()
+                    .p_5()
+                    .rounded_2xl()
+                    .bg(t.bg_surface)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.text)
+                                            .child(self.tr("Output Audio", "Audio Output")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(t.text_dim)
+                                            .child(self.tr(
+                                                "Pilih speaker/headset. Langsung berpindah meski lagu sedang diputar (disimpan otomatis).",
+                                                "Choose your speaker/headset. Switches live even mid-song (saved automatically).",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("set-audio-refresh")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_xl()
+                                    .bg(t.bg_card)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .hover(|s| s.bg(t.bg_card_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_audio_output_devices();
+                                        let msg = this
+                                            .tr(
+                                                "Daftar output audio diperbarui.",
+                                                "Audio output device list refreshed.",
+                                            )
+                                            .to_string();
+                                        this.set_toast(msg, false);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Muat Ulang", "Refresh")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("set-audio-default")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(if is_default {
+                                        t.accent_teal
+                                    } else {
+                                        t.border
+                                    })
+                                    .bg(if is_default {
+                                        rgba(0x14b8a626)
+                                    } else {
+                                        t.bg_card
+                                    })
+                                    .text_xs()
+                                    .font_weight(if is_default {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_default {
+                                        t.text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_audio_output_device(String::new());
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(self.tr("Default Sistem", "System Default"))
+                                    .when(is_default, |el| {
+                                        el.child(div().text_color(t.accent_teal).child("✓"))
+                                    }),
+                            )
+                            .children(devices.into_iter().enumerate().map(|(idx, dev_name)| {
+                                let is_active = !is_default
+                                    && active_dev.trim().eq_ignore_ascii_case(dev_name.trim());
+                                let dev_for_click = dev_name.clone();
+                                div()
+                                    .id(SharedString::from(format!("set-audio-dev-{}", idx)))
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        t.accent_teal
+                                    } else {
+                                        t.border
+                                    })
+                                    .bg(if is_active {
+                                        rgba(0x14b8a626)
+                                    } else {
+                                        t.bg_card
+                                    })
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_active {
+                                        t.text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_audio_output_device(dev_for_click.clone());
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(dev_name)
+                                    .when(is_active, |el| {
+                                        el.child(div().text_color(t.accent_teal).child("✓"))
+                                    })
+                            })),
+                    )
+                    .when(saved_missing, |el| {
+                        let note = if self.lang == "en" {
+                            format!(
+                                "Saved device \"{}\" is not connected; currently using System Default.",
+                                active_dev
+                            )
+                        } else {
+                            format!(
+                                "Perangkat tersimpan \"{}\" sedang tidak terhubung; sementara memakai Default Sistem.",
+                                active_dev
+                            )
+                        };
+                        el.child(div().text_xs().text_color(t.accent_amber).child(note))
+                    })
+            })
+            .child(
+                div()
+                    .p_5()
+                    .rounded_2xl()
+                    .bg(t.bg_surface)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child(self.tr(
+                                        "Sync Riwayat YouTube Music",
+                                        "YouTube Music History Sync",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child(self.tr(
+                                        "Kirim laporan putar & watchtime setelah 15 detik (pakai cookies.txt SAPISID) agar lagu baru ikut masuk ke riwayat & rekomendasi YT Music.",
+                                        "Send playback & watchtime pings after 15 seconds (via SAPISID cookies.txt) so new tracks feed into YT Music history & recommendations.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("set-ytm-hist-on")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(if self.ytm_history_sync {
+                                        t.accent_teal
+                                    } else {
+                                        t.border
+                                    })
+                                    .bg(if self.ytm_history_sync {
+                                        rgba(0x14b8a626)
+                                    } else {
+                                        t.bg_card
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if self.ytm_history_sync {
+                                        t.text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_ytm_history_sync(true);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Aktif", "On")),
+                            )
+                            .child(
+                                div()
+                                    .id("set-ytm-hist-off")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(if !self.ytm_history_sync {
+                                        t.accent_rose
+                                    } else {
+                                        t.border
+                                    })
+                                    .bg(if !self.ytm_history_sync {
+                                        t.accent_rose_soft
+                                    } else {
+                                        t.bg_card
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if !self.ytm_history_sync {
+                                        t.text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_ytm_history_sync(false);
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Nonaktif", "Off")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded_2xl()
+                    .bg(t.bg_surface)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child(self.tr(
+                                        "Sync Riwayat Spotify",
+                                        "Spotify History Sync",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child(self.tr(
+                                        "Spotify tidak menyediakan API/endpoint cookie untuk menulis riwayat putar (Recently Played) dari pemutar non-DRM. Lagu yang diputar tetap tercatat di Riwayat lokal aplikasi.",
+                                        "Spotify does not provide an API or cookie endpoint to write playback history (Recently Played) from non-DRM players. Played tracks are still saved in local app History.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_xl()
+                            .bg(t.bg_card)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_xs()
+                            .text_color(t.accent_amber)
+                            .child(self.tr("Dibatasi Spotify", "Read-Only")),
+                    ),
+            )
+            .child({
                 let active_id = self.theme_id.clone();
                 let grad_items = crate::theme::GRADIENT_PALETTES.iter().map(|p| {
                     let pid = p.id;
@@ -4095,13 +4804,45 @@ impl MvtApp {
                     .gap_3()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(self.tr(
-                                "File cookies.txt (YouTube Music Sync)",
-                                "cookies.txt file (YouTube Music Sync)",
-                            )),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(self.tr(
+                                        "File cookies.txt (YouTube Music Sync)",
+                                        "cookies.txt file (YouTube Music Sync)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-login-ytm")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded_xl()
+                                    .bg(rgba(0xf0309826))
+                                    .border_1()
+                                    .border_color(t.accent_rose)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .hover(|s| s.bg(rgba(0xf0309840)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_ytm_login();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.logging_in_ytm {
+                                        self.tr("Menunggu Login...", "Waiting for Login...")
+                                    } else {
+                                        self.tr("Login YouTube Music", "Login YouTube Music")
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -4209,13 +4950,45 @@ impl MvtApp {
                     .gap_3()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(self.tr(
-                                "File cookies.txt (Spotify Sync)",
-                                "cookies.txt file (Spotify Sync)",
-                            )),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child(self.tr(
+                                        "File cookies.txt (Spotify Sync)",
+                                        "cookies.txt file (Spotify Sync)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-login-sp")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_1p5()
+                                    .rounded_xl()
+                                    .bg(rgba(0x14b8a626))
+                                    .border_1()
+                                    .border_color(t.accent_teal)
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .hover(|s| s.bg(rgba(0x14b8a640)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_sp_login();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.logging_in_sp {
+                                        self.tr("Menunggu Login...", "Waiting for Login...")
+                                    } else {
+                                        self.tr("Login Spotify", "Login Spotify")
+                                    }),
+                            ),
                     )
                     .child(
                         div()
