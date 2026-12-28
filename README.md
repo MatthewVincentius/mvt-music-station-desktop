@@ -3,6 +3,7 @@
 **100% Native Rust + GPUI** tanpa Chromium/WebView2.
 
 ## Fitur Utama
+- **Bebas iklan dan tidak berbayar**
 - **UI GPU Native (`gpui 0.3.0` + `gpui_platform 0.3.0`)**: Win32 + DirectX + DirectWrite, RAM sangat ringan, ~0% CPU/GPU saat diam.
 - **Audio Native Rust (`rodio 0.20` + `symphonia`)**: memutar M4A/AAC (`itag=140`) secara atomik lewat `yt-dlp.exe` tanpa suara statis/race condition.
 - **Berjalan pada frekuensi 2 Channel, 16 bit, 48000 Hz**
