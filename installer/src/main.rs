@@ -825,7 +825,7 @@ fn main() {
         return;
     }
 
-    log_setup("=== Starting MVT Music Station Setup v3.10.21 ===");
+    log_setup("=== Starting MVT Music Station Setup v3.10.22 ===");
 
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
