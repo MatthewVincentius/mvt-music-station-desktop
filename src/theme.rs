@@ -10,7 +10,7 @@ pub struct ThemePalette {
     pub c3: u32,
 }
 
-pub const GRADIENT_PALETTES: [ThemePalette; 10] = [
+pub const GRADIENT_PALETTES: [ThemePalette; 16] = [
     ThemePalette {
         id: "grad_neon_mvt",
         name: "Neon MVT",
@@ -23,77 +23,125 @@ pub const GRADIENT_PALETTES: [ThemePalette; 10] = [
         id: "grad_sunset",
         name: "Sunset Fire",
         is_gradient: true,
-        c1: 0xff5e3a,
-        c2: 0xff2a68,
+        c1: 0xff512f,
+        c2: 0xdd2476,
         c3: 0xffb347,
     },
     ThemePalette {
         id: "grad_aurora",
-        name: "Aurora Mint",
+        name: "Aurora Borealis",
         is_gradient: true,
         c1: 0x00f5a0,
         c2: 0x00d9f5,
-        c3: 0x6c5ce7,
+        c3: 0x7c3aed,
     },
     ThemePalette {
-        id: "grad_ocean",
-        name: "Ocean Breeze",
-        is_gradient: true,
-        c1: 0x0093e9,
-        c2: 0x4facfe,
-        c3: 0x80d0c7,
-    },
-    ThemePalette {
-        id: "grad_cyber_gold",
-        name: "Cyber Gold",
+        id: "grad_solar_gold",
+        name: "Solar Gold",
         is_gradient: true,
         c1: 0xf7971e,
         c2: 0xffd200,
         c3: 0xff6a00,
     },
     ThemePalette {
-        id: "grad_crimson",
-        name: "Crimson Rose",
+        id: "grad_deep_ocean",
+        name: "Deep Ocean",
         is_gradient: true,
-        c1: 0xff416c,
-        c2: 0xe91e63,
-        c3: 0xff4b2b,
+        c1: 0x0072ff,
+        c2: 0x00c6ff,
+        c3: 0x0f766e,
     },
     ThemePalette {
-        id: "grad_emerald",
-        name: "Emerald Pulse",
+        id: "grad_matcha_cream",
+        name: "Matcha Mint",
         is_gradient: true,
-        c1: 0x11998e,
-        c2: 0x38ef7d,
-        c3: 0x00c9a7,
+        c1: 0x84cc16,
+        c2: 0x10b981,
+        c3: 0x065f46,
     },
     ThemePalette {
-        id: "grad_indigo",
-        name: "Indigo Sky",
+        id: "grad_sakura",
+        name: "Sakura Blossom",
         is_gradient: true,
-        c1: 0x5f72bd,
-        c2: 0x9b23ea,
-        c3: 0x48c6ef,
+        c1: 0xff9a9e,
+        c2: 0xfad0c4,
+        c3: 0xf472b6,
     },
     ThemePalette {
-        id: "grad_peach",
-        name: "Peach Glow",
+        id: "grad_crimson_eclipse",
+        name: "Crimson Eclipse",
         is_gradient: true,
-        c1: 0xff9a8b,
-        c2: 0xff6a88,
-        c3: 0xffb199,
+        c1: 0xdc2626,
+        c2: 0x7f1d1d,
+        c3: 0xf97316,
     },
     ThemePalette {
-        id: "grad_violet_ice",
-        name: "Violet Ice",
+        id: "grad_cyber_lime",
+        name: "Cyber Lime",
         is_gradient: true,
-        c1: 0xb721ff,
-        c2: 0x7c3aed,
-        c3: 0x21d4fd,
+        c1: 0xa3e635,
+        c2: 0x22d3ee,
+        c3: 0x3b82f6,
+    },
+    ThemePalette {
+        id: "grad_royal_velvet",
+        name: "Royal Velvet",
+        is_gradient: true,
+        c1: 0x4c1d95,
+        c2: 0x9333ea,
+        c3: 0xeab308,
+    },
+    ThemePalette {
+        id: "grad_nordic_ice",
+        name: "Nordic Ice",
+        is_gradient: true,
+        c1: 0xe0f2fe,
+        c2: 0x7dd3fc,
+        c3: 0x6366f1,
+    },
+    ThemePalette {
+        id: "grad_coffee_bronze",
+        name: "Coffee Bronze",
+        is_gradient: true,
+        c1: 0xd97706,
+        c2: 0x78350f,
+        c3: 0xfcd34d,
+    },
+    ThemePalette {
+        id: "grad_synthwave",
+        name: "Synthwave 84",
+        is_gradient: true,
+        c1: 0xff00cc,
+        c2: 0x333399,
+        c3: 0x00ffff,
+    },
+    ThemePalette {
+        id: "grad_coral_reef",
+        name: "Coral Reef",
+        is_gradient: true,
+        c1: 0xfb7185,
+        c2: 0xf59e0b,
+        c3: 0x14b8a6,
+    },
+    ThemePalette {
+        id: "grad_graphite_pearl",
+        name: "Graphite Pearl",
+        is_gradient: true,
+        c1: 0x94a3b8,
+        c2: 0xe2e8f0,
+        c3: 0x475569,
+    },
+    ThemePalette {
+        id: "grad_forest_ember",
+        name: "Forest Ember",
+        is_gradient: true,
+        c1: 0x15803d,
+        c2: 0xca8a04,
+        c3: 0xb91c1c,
     },
 ];
 
-pub const SOLID_PALETTES: [ThemePalette; 10] = [
+pub const SOLID_PALETTES: [ThemePalette; 16] = [
     ThemePalette {
         id: "solid_magenta",
         name: "Magenta",
@@ -103,60 +151,76 @@ pub const SOLID_PALETTES: [ThemePalette; 10] = [
         c3: 0xf03098,
     },
     ThemePalette {
-        id: "solid_violet",
-        name: "Violet",
+        id: "solid_crimson",
+        name: "Crimson Red",
         is_gradient: false,
-        c1: 0x9040c0,
-        c2: 0x9040c0,
-        c3: 0x9040c0,
+        c1: 0xef4444,
+        c2: 0xef4444,
+        c3: 0xef4444,
     },
     ThemePalette {
-        id: "solid_cyan",
-        name: "Cyan",
+        id: "solid_orange",
+        name: "Tangerine",
         is_gradient: false,
-        c1: 0x30c0e0,
-        c2: 0x30c0e0,
-        c3: 0x30c0e0,
-    },
-    ThemePalette {
-        id: "solid_blue",
-        name: "Blue",
-        is_gradient: false,
-        c1: 0x3b82f6,
-        c2: 0x3b82f6,
-        c3: 0x3b82f6,
-    },
-    ThemePalette {
-        id: "solid_emerald",
-        name: "Emerald",
-        is_gradient: false,
-        c1: 0x10b981,
-        c2: 0x10b981,
-        c3: 0x10b981,
+        c1: 0xf97316,
+        c2: 0xf97316,
+        c3: 0xf97316,
     },
     ThemePalette {
         id: "solid_amber",
-        name: "Amber",
+        name: "Amber Gold",
         is_gradient: false,
         c1: 0xf59e0b,
         c2: 0xf59e0b,
         c3: 0xf59e0b,
     },
     ThemePalette {
-        id: "solid_rose",
-        name: "Rose",
+        id: "solid_yellow",
+        name: "Sunbeam Yellow",
         is_gradient: false,
-        c1: 0xf43f5e,
-        c2: 0xf43f5e,
-        c3: 0xf43f5e,
+        c1: 0xfacc15,
+        c2: 0xfacc15,
+        c3: 0xfacc15,
     },
     ThemePalette {
-        id: "solid_orange",
-        name: "Orange",
+        id: "solid_lime",
+        name: "Acid Lime",
         is_gradient: false,
-        c1: 0xf97316,
-        c2: 0xf97316,
-        c3: 0xf97316,
+        c1: 0x84cc16,
+        c2: 0x84cc16,
+        c3: 0x84cc16,
+    },
+    ThemePalette {
+        id: "solid_emerald",
+        name: "Emerald Green",
+        is_gradient: false,
+        c1: 0x10b981,
+        c2: 0x10b981,
+        c3: 0x10b981,
+    },
+    ThemePalette {
+        id: "solid_teal",
+        name: "Deep Teal",
+        is_gradient: false,
+        c1: 0x14b8a6,
+        c2: 0x14b8a6,
+        c3: 0x14b8a6,
+    },
+    ThemePalette {
+        id: "solid_cyan",
+        name: "Electric Cyan",
+        is_gradient: false,
+        c1: 0x06b6d4,
+        c2: 0x06b6d4,
+        c3: 0x06b6d4,
+    },
+    ThemePalette {
+        id: "solid_blue",
+        name: "Cobalt Blue",
+        is_gradient: false,
+        c1: 0x3b82f6,
+        c2: 0x3b82f6,
+        c3: 0x3b82f6,
     },
     ThemePalette {
         id: "solid_indigo",
@@ -167,12 +231,44 @@ pub const SOLID_PALETTES: [ThemePalette; 10] = [
         c3: 0x6366f1,
     },
     ThemePalette {
+        id: "solid_violet",
+        name: "Royal Violet",
+        is_gradient: false,
+        c1: 0x8b5cf6,
+        c2: 0x8b5cf6,
+        c3: 0x8b5cf6,
+    },
+    ThemePalette {
+        id: "solid_rose",
+        name: "Coral Rose",
+        is_gradient: false,
+        c1: 0xf43f5e,
+        c2: 0xf43f5e,
+        c3: 0xf43f5e,
+    },
+    ThemePalette {
+        id: "solid_copper",
+        name: "Copper Bronze",
+        is_gradient: false,
+        c1: 0xb45309,
+        c2: 0xb45309,
+        c3: 0xb45309,
+    },
+    ThemePalette {
         id: "solid_silver",
-        name: "Silver",
+        name: "Titanium Silver",
         is_gradient: false,
         c1: 0xcbd5e1,
         c2: 0xcbd5e1,
         c3: 0xcbd5e1,
+    },
+    ThemePalette {
+        id: "solid_pearl",
+        name: "Pure Pearl",
+        is_gradient: false,
+        c1: 0xf8fafc,
+        c2: 0xf8fafc,
+        c3: 0xf8fafc,
     },
 ];
 
@@ -188,6 +284,29 @@ pub fn palette_by_id(id: &str) -> ThemePalette {
 
 pub fn rgb_with_alpha(c: u32, a: u32) -> Rgba {
     rgba(((c & 0x00ff_ffff) << 8) | (a & 0xff))
+}
+
+/// Menghitung warna komplementer / oposisi kontras tinggi dari warna tema aktif
+/// agar tetap terang dan jelas terlihat di atas permukaan gelap Liquid Glass.
+pub fn opposite_contrast_u32(c: u32) -> u32 {
+    let r = 255 - ((c >> 16) & 0xff);
+    let g = 255 - ((c >> 8) & 0xff);
+    let b = 255 - (c & 0xff);
+    // Pastikan cukup terang (minimal luminance ~165) agar kontras di UI gelap
+    let max_c = r.max(g).max(b);
+    let (r, g, b) = if max_c < 190 && max_c > 0 {
+        let scale = 235.0 / (max_c as f32);
+        (
+            ((r as f32) * scale).round().min(255.0) as u32,
+            ((g as f32) * scale).round().min(255.0) as u32,
+            ((b as f32) * scale).round().min(255.0) as u32,
+        )
+    } else if max_c == 0 {
+        (0x38, 0xbd, 0xf8)
+    } else {
+        (r, g, b)
+    };
+    (r << 16) | (g << 8) | b
 }
 
 pub fn lerp_rgb_u32(c0: u32, c1: u32, t: f32) -> (u32, u32, u32) {
@@ -233,7 +352,7 @@ impl ThemePalette {
     }
 }
 
-/// Palet warna dinamis (10 kombinasi gradasi & 10 warna dasar solid)
+/// Palet warna dinamis dengan estetika iOS Liquid Glass (kaca buram transparan + specular border).
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub bg_root: Rgba,
@@ -272,24 +391,25 @@ impl Theme {
     }
 
     pub fn normal_with_palette(p: ThemePalette) -> Self {
+        // iOS Liquid Glass: permukaan transparan berlapis dengan rim specular putih lembut
         Self {
-            bg_root: rgba(0x07070eff),
-            bg_sidebar: tint_dark(p.c2, 0x0b0b18, 0.14, 0xd6),
-            bg_topbar: tint_dark(p.c2, 0x0b0b18, 0.10, 0xd6),
-            bg_player: tint_dark(p.c1, 0x0b0b18, 0.12, 0xea),
-            bg_card: rgba(0xffffff0b),
-            bg_card_hover: rgb_with_alpha(p.c2, 0x22),
-            bg_surface: tint_dark(p.c2, 0x101022, 0.10, 0xe6),
-            border: rgba(0xffffff14),
-            border_strong: rgb_with_alpha(p.c2, 0x44),
-            text: rgba(0xf4f4f8ff),
-            text_muted: rgba(0xa5a3b8ff),
-            text_dim: rgba(0x716e87ff),
+            bg_root: tint_dark(p.c2, 0x05060c, 0.08, 0xff),
+            bg_sidebar: tint_dark(p.c2, 0x101320, 0.14, 0x8f),
+            bg_topbar: tint_dark(p.c2, 0x101320, 0.10, 0x80),
+            bg_player: tint_dark(p.c1, 0x101320, 0.12, 0x9c),
+            bg_card: rgba(0xffffff12),
+            bg_card_hover: rgba(0xffffff22),
+            bg_surface: tint_dark(p.c2, 0x141726, 0.10, 0x88),
+            border: rgba(0xffffff26),
+            border_strong: rgba(0xffffff38),
+            text: rgba(0xf8f9fcff),
+            text_muted: rgba(0xcbd5e1dd),
+            text_dim: rgba(0x94a3b8b8),
             accent_rose: rgb_with_alpha(p.c1, 0xff),
-            accent_rose_soft: rgb_with_alpha(p.c1, 0x26),
+            accent_rose_soft: rgb_with_alpha(p.c1, 0x2e),
             accent_amber: rgb_with_alpha(p.c2, 0xff),
             accent_teal: rgb_with_alpha(p.c3, 0xff),
-            accent_teal_soft: rgb_with_alpha(p.c3, 0x22),
+            accent_teal_soft: rgb_with_alpha(p.c3, 0x2b),
             accent_cyan: rgb_with_alpha(p.c3, 0xff),
         }
     }

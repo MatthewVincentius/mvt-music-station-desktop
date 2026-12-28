@@ -324,22 +324,27 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
     let fmt_any = "ba*/b*/bestaudio/18/best";
 
     let mut last_err = String::new();
-    let mut attempts: Vec<(Option<&PathBuf>, Option<&str>, Option<&str>, Option<&str>, u64)> = vec![
-        (None, None, Some(fmt_primary), Some("abr,asr"), 0),
-        (None, Some("android_vr,ios,web"), Some(fmt_primary), Some("abr,asr"), 150),
-        (None, Some("mweb,tv_simply,web_safari"), Some(fmt_fallback), None, 200),
-        (None, None, Some(fmt_any), None, 200),
-    ];
-    if let Some(cp) = cookies_opt {
-        attempts.push((Some(cp), None, Some(fmt_fallback), None, 250));
-        attempts.push((Some(cp), Some("tv,web_safari"), Some(fmt_any), None, 250));
-        attempts.push((Some(cp), None, None, None, 250));
-    }
-    // Jaring pengaman terakhir tanpa cookies dan tanpa batasan format/sort
-    attempts.push((None, Some("android,ios"), Some(fmt_any), None, 250));
-    attempts.push((None, None, None, None, 250));
+    let mut first_cookie_err: Option<String> = None;
+    let mut attempts: Vec<(bool, Option<&PathBuf>, Option<&str>, Option<&str>, Option<&str>, u64)> =
+        Vec::new();
 
-    for (cookie_path, client, fmt, sort_spec, delay_ms) in attempts {
+    // Saat cookies.txt tersedia, prioritaskan percobaan DENGAN cookies lebih dulu
+    // agar tidak memicu bot-check YouTube akibat 4 request tanpa cookies di awal.
+    if let Some(cp) = cookies_opt {
+        attempts.push((true, Some(cp), None, Some(fmt_primary), Some("abr,asr"), 0));
+        attempts.push((true, Some(cp), None, Some(fmt_fallback), None, 200));
+        attempts.push((true, Some(cp), Some("tv,web_safari"), Some(fmt_any), None, 200));
+        attempts.push((true, Some(cp), None, None, None, 200));
+    }
+
+    // Fallback tanpa cookies jika diperlukan
+    attempts.push((false, None, None, Some(fmt_primary), Some("abr,asr"), 150));
+    attempts.push((false, None, Some("android_vr,ios,web"), Some(fmt_primary), Some("abr,asr"), 150));
+    attempts.push((false, None, Some("mweb,tv_simply,web_safari"), Some(fmt_fallback), None, 200));
+    attempts.push((false, None, Some("android,ios"), Some(fmt_any), None, 200));
+    attempts.push((false, None, None, None, None, 200));
+
+    for (used_cookies, cookie_path, client, fmt, sort_spec, delay_ms) in attempts {
         if delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
@@ -351,6 +356,9 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
                     || lower.contains("private video")
                     || lower.contains("this video has been removed")
                     || lower.contains("account associated with this video has been terminated");
+                if used_cookies && first_cookie_err.is_none() {
+                    first_cookie_err = Some(e.clone());
+                }
                 last_err = e;
                 if is_permanent {
                     break;
@@ -360,6 +368,12 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
     }
 
     remove_partial(&clean_vid);
+    // Jangan timpa error asli dari percobaan cookies dengan error fallback tanpa cookies
+    if let Some(ce) = first_cookie_err {
+        if last_err.to_ascii_lowercase().contains("sign in to confirm") {
+            return Err(ce);
+        }
+    }
     Err(last_err)
 }
 

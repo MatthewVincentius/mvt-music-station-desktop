@@ -1,8 +1,22 @@
+use reqwest::blocking::Client;
 use sha1::{Digest, Sha1};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+
+fn shared_http_client() -> Option<&'static Client> {
+    static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .pool_max_idle_per_host(4)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
 
 pub fn get_thumb_cache_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("mvt-gpui-thumbs");
@@ -47,19 +61,33 @@ pub fn thumb_path_for(url: &str) -> PathBuf {
 #[derive(Clone, Default)]
 pub struct ThumbLoader {
     in_flight: Arc<Mutex<HashSet<String>>>,
+    resolved: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 impl ThumbLoader {
-    /// Mengembalikan path lokal jika thumbnail sudah ada di cache disk.
-    /// Jika belum, mengunduh secara asinkron di background thread lalu memanggil callback.
+    /// Mengembalikan path lokal jika thumbnail sudah ada di cache memori/disk.
+    /// Jika belum, mengunduh secara asinkron dengan shared HTTP client lalu memanggil callback.
     pub fn get_or_fetch(&self, url: &str, on_done: Arc<dyn Fn() + Send + Sync>) -> Option<PathBuf> {
         if url.is_empty() {
             return None;
         }
+        // Cek cache memori terlebih dahulu agar render loop tidak melakukan SHA1 & fs::metadata berulang
+        if let Ok(map) = self.resolved.lock() {
+            if let Some(p) = map.get(url) {
+                return Some(p.clone());
+            }
+        }
+
         let path = thumb_path_for(url);
         if path.exists() {
             if let Ok(meta) = std::fs::metadata(&path) {
                 if meta.len() > 256 {
+                    if let Ok(mut map) = self.resolved.lock() {
+                        if map.len() > 96 {
+                            map.clear();
+                        }
+                        map.insert(url.to_string(), path.clone());
+                    }
                     return Some(path);
                 }
             }
@@ -74,17 +102,22 @@ impl ThumbLoader {
 
         let url_owned = url.to_string();
         let in_flight = self.in_flight.clone();
+        let resolved = self.resolved.clone();
         thread::spawn(move || {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build();
-            if let Ok(c) = client {
+            if let Some(c) = shared_http_client() {
                 if let Ok(resp) = c.get(&url_owned).send() {
                     if let Ok(bytes) = resp.bytes() {
                         if bytes.len() > 256 {
                             let tmp = path.with_extension("tmp");
                             if std::fs::write(&tmp, &bytes).is_ok() {
-                                let _ = std::fs::rename(&tmp, &path);
+                                if std::fs::rename(&tmp, &path).is_ok() {
+                                    if let Ok(mut map) = resolved.lock() {
+                                        if map.len() > 96 {
+                                            map.clear();
+                                        }
+                                        map.insert(url_owned.clone(), path);
+                                    }
+                                }
                             }
                         }
                     }
@@ -94,5 +127,55 @@ impl ThumbLoader {
             on_done();
         });
         None
+    }
+
+    /// Mengunduh thumbnail tersembunyi (di dalam "Show more") ke disk saja di 1 thread latar
+    /// tanpa decode ke RAM/GPU dan tanpa memicu re-render, agar klik "Show more" terasa instan.
+    pub fn prefetch_to_disk(&self, urls: Vec<String>) {
+        let pending: Vec<String> = urls
+            .into_iter()
+            .filter(|u| !u.is_empty())
+            .filter(|u| {
+                let path = thumb_path_for(u);
+                if path.exists() {
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        if meta.len() > 256 {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let in_flight = self.in_flight.clone();
+        thread::spawn(move || {
+            let Some(c) = shared_http_client() else {
+                return;
+            };
+            for url in pending {
+                {
+                    let mut set = in_flight.lock().unwrap();
+                    if set.contains(&url) {
+                        continue;
+                    }
+                    set.insert(url.clone());
+                }
+                let path = thumb_path_for(&url);
+                if let Ok(resp) = c.get(&url).send() {
+                    if let Ok(bytes) = resp.bytes() {
+                        if bytes.len() > 256 {
+                            let tmp = path.with_extension("tmp");
+                            if std::fs::write(&tmp, &bytes).is_ok() {
+                                let _ = std::fs::rename(&tmp, &path);
+                            }
+                        }
+                    }
+                }
+                in_flight.lock().unwrap().remove(&url);
+            }
+        });
     }
 }

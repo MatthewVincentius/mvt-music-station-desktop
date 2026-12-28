@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginTarget {
@@ -55,6 +55,43 @@ impl LoginTarget {
                 });
             base.join("mvt-music-station").join("cookies").join(filename)
         }
+    }
+
+    /// Folder profil browser permanen khusus login MVT Music Station agar sesi
+    /// Google/Spotify & device trust token tersimpan antar restart PC.
+    pub fn persistent_profile_dir(&self) -> PathBuf {
+        let sub = match self {
+            LoginTarget::YouTubeMusic => "ytm",
+            LoginTarget::Spotify => "spotify",
+        };
+        #[cfg(target_os = "windows")]
+        {
+            if Path::new(r"D:\").exists() {
+                return PathBuf::from(r"D:\MVTMusicStation\LoginProfile").join(sub);
+            }
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                return PathBuf::from(local)
+                    .join("MVTMusicStation")
+                    .join("LoginProfile")
+                    .join(sub);
+            }
+            std::env::temp_dir().join("mvt-login-profile").join(sub)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let base = std::env::var("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                    PathBuf::from(home).join(".local").join("share")
+                });
+            base.join("mvt-music-station").join("login-profile").join(sub)
+        }
+    }
+
+    pub fn has_persistent_profile(&self) -> bool {
+        let dir = self.persistent_profile_dir();
+        dir.join("Default").exists() || dir.join("Local State").exists()
     }
 
     fn matches_domain(&self, domain: &str) -> bool {
@@ -330,7 +367,6 @@ fn format_netscape_cookies(target: LoginTarget, cookies: &[Value]) -> String {
 
 struct PopupGuard {
     child: Option<Child>,
-    profile_dir: PathBuf,
 }
 
 impl Drop for PopupGuard {
@@ -339,29 +375,19 @@ impl Drop for PopupGuard {
             let _ = c.kill();
             let _ = c.wait();
         }
-        // Beri waktu singkat agar browser melepas lock file sebelum cleanup
-        std::thread::sleep(Duration::from_millis(250));
-        let _ = std::fs::remove_dir_all(&self.profile_dir);
+        // Profil browser permanen TIDAK dihapus agar sesi login & device trust token tetap tersimpan.
     }
 }
 
-/// Membuka jendela popup login sementara (terisolasi, tanpa address bar),
+/// Membuka jendela popup login menggunakan profil permanen (terisolasi, tanpa address bar),
 /// menunggu sampai cookie autentikasi terdeteksi, menyimpannya ke file cookies.txt,
-/// lalu langsung menutup popup dan menghapus profil sementara.
+/// lalu menutup popup sambil mempertahankan sesi browser untuk auto-refresh berikutnya.
 pub fn run_login_popup(target: LoginTarget) -> Result<PathBuf, String> {
     let browser = find_chromium_browser().ok_or_else(|| {
         "Tidak menemukan Microsoft Edge, Chrome, atau Brave di komputer ini.".to_string()
     })?;
     let port = find_free_port()?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let tag = match target {
-        LoginTarget::YouTubeMusic => "ytm",
-        LoginTarget::Spotify => "spotify",
-    };
-    let profile_dir = std::env::temp_dir().join(format!("mvt-login-{}-{}", tag, ts));
+    let profile_dir = target.persistent_profile_dir();
     let _ = std::fs::create_dir_all(&profile_dir);
 
     let url = target.start_url();
@@ -386,7 +412,6 @@ pub fn run_login_popup(target: LoginTarget) -> Result<PathBuf, String> {
 
     let mut guard = PopupGuard {
         child: Some(child),
-        profile_dir,
     };
 
     // Tunggu sampai endpoint CDP siap.
@@ -497,4 +522,121 @@ pub fn run_login_popup(target: LoginTarget) -> Result<PathBuf, String> {
 
     let _ = ws_send_text(&mut ws, r#"{"id":99999,"method":"Browser.close"}"#);
     Err("Waktu login habis (5 menit). Silakan coba lagi.".into())
+}
+
+/// Menyegarkan cookies.txt secara senyap (headless) dari profil browser permanen
+/// tanpa membuka jendela popup dan tanpa meminta email/password/verifikasi HP ulang.
+pub fn refresh_cookies_headless(target: LoginTarget) -> Result<PathBuf, String> {
+    if !target.has_persistent_profile() {
+        return Err("Profil login permanen belum ada.".into());
+    }
+    let browser = find_chromium_browser().ok_or_else(|| {
+        "Tidak menemukan Microsoft Edge, Chrome, atau Brave di komputer ini.".to_string()
+    })?;
+    let port = find_free_port()?;
+    let profile_dir = target.persistent_profile_dir();
+    let url = target.start_url();
+
+    let mut cmd = Command::new(&browser);
+    cmd.args([
+        "--headless=new",
+        "--disable-gpu",
+        &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+        &format!("--remote-debugging-port={}", port),
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-proxy-server",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-background-mode",
+        "--disable-features=msEdgeFirstRunExperience",
+        &url,
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Gagal menjalankan refresh cookies headless: {}", e))?;
+
+    let mut guard = PopupGuard { child: Some(child) };
+
+    let start = Instant::now();
+    let mut ws_stream: Option<TcpStream> = None;
+    let mut startup_misses = 0u32;
+    while start.elapsed() < Duration::from_secs(12) {
+        if let Ok(ws_path) = fetch_ws_path(port) {
+            if let Ok(s) = cdp_connect(port, &ws_path) {
+                ws_stream = Some(s);
+                break;
+            }
+        }
+        let child_exited = guard
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok())
+            .flatten()
+            .is_some();
+        if child_exited {
+            startup_misses += 1;
+            if startup_misses >= 8 {
+                return Err("Proses refresh cookies berhenti lebih awal.".into());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    let mut ws = ws_stream.ok_or_else(|| "Gagal terhubung ke CDP headless.".to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut req_id = 1u64;
+
+    while Instant::now() < deadline {
+        let sent_id = req_id;
+        let cmd_json = format!(r#"{{"id":{},"method":"Storage.getCookies"}}"#, sent_id);
+        req_id += 1;
+
+        if ws_send_text(&mut ws, &cmd_json).is_ok() {
+            for _ in 0..8 {
+                match ws_read_text(&mut ws) {
+                    Ok(resp_str) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&resp_str) {
+                            if val["id"].as_u64() == Some(sent_id) {
+                                if let Some(cookies) = val["result"]["cookies"].as_array() {
+                                    if target.is_authenticated(cookies) {
+                                        let content = format_netscape_cookies(target, cookies);
+                                        let out_path = target.default_cookie_path();
+                                        if let Some(parent) = out_path.parent() {
+                                            std::fs::create_dir_all(parent).map_err(|e| {
+                                                format!("Gagal membuat folder cookies: {}", e)
+                                            })?;
+                                        }
+                                        std::fs::write(&out_path, content).map_err(|e| {
+                                            format!("Gagal menyimpan cookies.txt: {}", e)
+                                        })?;
+                                        let _ = ws_send_text(
+                                            &mut ws,
+                                            r#"{"id":99999,"method":"Browser.close"}"#,
+                                        );
+                                        std::thread::sleep(Duration::from_millis(150));
+                                        drop(ws);
+                                        drop(guard);
+                                        return Ok(out_path);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(600));
+    }
+
+    let _ = ws_send_text(&mut ws, r#"{"id":99999,"method":"Browser.close"}"#);
+    Err("Sesi profil permanen sudah kedaluwarsa, silakan login ulang lewat popup.".into())
 }

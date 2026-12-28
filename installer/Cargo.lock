@@ -2696,7 +2696,7 @@ dependencies = [
 
 [[package]]
 name = "mvt-setup"
-version = "3.10.14"
+version = "3.11.0"
 dependencies = [
  "gpui",
  "gpui_platform",

@@ -206,6 +206,40 @@ fn icon(path: &'static str, size_px: f32, color: gpui::Rgba) -> impl IntoElement
     svg().path(path).size(px(size_px)).flex_shrink_0().text_color(color)
 }
 
+fn icon_rotated(
+    path: &'static str,
+    size_px: f32,
+    color: gpui::Rgba,
+    angle_rad: f32,
+) -> impl IntoElement {
+    svg()
+        .path(path)
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+        .with_transformation(gpui::Transformation::rotate(gpui::radians(angle_rad)))
+}
+
+/// Meminta OS melepas halaman working set yang sudah tidak terpakai (tanpa mengubah fungsi/tampilan).
+#[cfg(target_os = "windows")]
+pub fn trim_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(
+            process: isize,
+            min_working_set_size: usize,
+            max_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let h = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn trim_working_set() {}
+
 #[derive(Clone, PartialEq, Eq)]
 enum ActiveView {
     Home,
@@ -250,6 +284,10 @@ enum AppEvent {
     SpCookiesPicked(String),
     YtmLoginDone(Result<String, String>),
     SpLoginDone(Result<String, String>),
+    SilentCookieRefreshed {
+        is_spotify: bool,
+        path: String,
+    },
     ThumbReady,
     Toast(String, bool),
     TrayTogglePlay,
@@ -377,6 +415,9 @@ pub struct MvtApp {
     ytm_history_sync: bool,
     ytm_reported_track: String,
     home_expanded_shelves: HashSet<usize>,
+    audio_dropdown_open: bool,
+    theme_grad_dropdown_open: bool,
+    theme_solid_dropdown_open: bool,
 }
 
 impl MvtApp {
@@ -567,9 +608,13 @@ impl MvtApp {
             ytm_history_sync,
             ytm_reported_track: String::new(),
             home_expanded_shelves: HashSet::new(),
+            audio_dropdown_open: false,
+            theme_grad_dropdown_open: false,
+            theme_solid_dropdown_open: false,
         };
 
         app.spawn_load_home();
+        app.spawn_silent_cookie_refresh();
         app.start_event_pump(cx);
         let tx_toggle = app.tx.clone();
         let tx_next = app.tx.clone();
@@ -664,23 +709,22 @@ impl MvtApp {
 
     fn start_event_pump(&self, cx: &mut Context<Self>) {
         let mut splash_active = !self.splash_done;
-        let mut fast_viz = false;
+        let mut anim_60fps = true;
         let mut win_active = true;
         cx.spawn(async move |this, cx| loop {
-            let delay = if splash_active {
+            let delay = if splash_active || (win_active && anim_60fps) {
+                // Semua animasi (splash, hero banner sheen, refresh spin, visualizer) berjalan mulus 60 FPS.
                 Duration::from_millis(16)
             } else if !win_active {
                 // Saat jendela tidak fokus, di-minimize, atau di background/tray:
                 // hemat CPU/GPU, cukup cek event/lagu selesai tiap 350ms.
                 Duration::from_millis(350)
-            } else if fast_viz {
-                Duration::from_millis(33)
             } else {
                 Duration::from_millis(90)
             };
             cx.background_executor().timer(delay).await;
             let mut next_splash_active = false;
-            let mut next_fast_viz = false;
+            let mut next_anim_60fps = false;
             let mut next_win_active = crate::tray::is_main_window_active();
             let keep_going = cx.update(|cx| {
                 if let Some(entity) = this.upgrade() {
@@ -696,7 +740,11 @@ impl MvtApp {
                             && app.blink_tick % 4 == 0;
                         if !app.splash_done && app.splash_start.elapsed().as_secs_f32() >= 2.2 {
                             app.splash_done = true;
+                            trim_working_set();
                             cx.notify();
+                        }
+                        if prev_active && !live_active {
+                            trim_working_set();
                         }
                         next_splash_active = !app.splash_done;
                         if !app.splash_done {
@@ -716,11 +764,12 @@ impl MvtApp {
                             }
                             return;
                         }
-                        next_fast_viz = live_active
-                            && app.active_view == ActiveView::NowPlaying
-                            && app.is_playing;
                         let anim_dirty = live_active
-                            && (app.is_playing || app.is_loading_audio || app.home_loading);
+                            && (app.is_playing
+                                || app.is_loading_audio
+                                || app.home_loading
+                                || app.active_view == ActiveView::Home);
+                        next_anim_60fps = anim_dirty;
                         if anim_dirty {
                             app.anim_tick = app.anim_tick.wrapping_add(1);
                         }
@@ -736,7 +785,7 @@ impl MvtApp {
                 }
             });
             splash_active = next_splash_active;
-            fast_viz = next_fast_viz;
+            anim_60fps = next_anim_60fps;
             win_active = next_win_active;
             if !keep_going {
                 break;
@@ -756,13 +805,43 @@ impl MvtApp {
                     self.home_loading = false;
                     self.ytm_synced = ytm_ok;
                     self.sp_synced = sp_ok;
+                    // Prefetch hanya ke disk (bukan RAM/GPU texture) untuk item di dalam "Show more"
+                    // agar hemat memori saat collapsed tapi tetap instan saat "Show more" diklik.
+                    let hidden_urls: Vec<String> = data
+                        .shelves
+                        .iter()
+                        .flat_map(|s| s.items.iter().skip(6).map(|it| it.thumbnail.clone()))
+                        .filter(|u| !u.is_empty())
+                        .collect();
+                    if !hidden_urls.is_empty() {
+                        self.thumbs.prefetch_to_disk(hidden_urls);
+                    }
                     self.home_data = Some(data);
+                    trim_working_set();
                     if ytm_ok && sp_ok {
-                        self.set_toast("Beranda YouTube Music & Spotify diperbarui.", false);
+                        self.set_toast(
+                            self.tr(
+                                "Beranda YouTube Music & Spotify diperbarui.",
+                                "YouTube Music & Spotify Home refreshed.",
+                            ),
+                            false,
+                        );
                     } else if ytm_ok {
-                        self.set_toast("Beranda YouTube Music diperbarui.", false);
+                        self.set_toast(
+                            self.tr(
+                                "Beranda YouTube Music diperbarui.",
+                                "YouTube Music Home refreshed.",
+                            ),
+                            false,
+                        );
                     } else if sp_ok {
-                        self.set_toast("Beranda Spotify diperbarui.", false);
+                        self.set_toast(
+                            self.tr(
+                                "Beranda Spotify diperbarui.",
+                                "Spotify Home refreshed.",
+                            ),
+                            false,
+                        );
                     }
                 }
                 AppEvent::SearchDone(yt, sp) => {
@@ -811,7 +890,7 @@ impl MvtApp {
                 AppEvent::AudioFailed(msg) => {
                     self.is_loading_audio = false;
                     self.is_playing = false;
-                    self.set_toast(format!("Gagal memutar: {}", msg), true);
+                    self.set_toast(if self.lang == "en" { format!("Failed to play: {}", msg) } else { format!("Gagal memutar: {}", msg) }, true);
                 }
                 AppEvent::TrayTogglePlay => {
                     self.toggle_play();
@@ -838,9 +917,9 @@ impl MvtApp {
                         self.save_queue_state();
                         if n > 1 {
                             self.queue_open = true;
-                            self.set_toast(format!("Memutar playlist ({} lagu).", n), false);
+                            self.set_toast(if self.lang == "en" { format!("Playing playlist ({} tracks).", n) } else { format!("Memutar playlist ({} lagu).", n) }, false);
                         } else {
-                            self.set_toast(format!("Memutar: {}", first.title), false);
+                            self.set_toast(if self.lang == "en" { format!("Playing: {}", first.title) } else { format!("Memutar: {}", first.title) }, false);
                         }
                         self.start_play_track(first);
                     }
@@ -901,7 +980,7 @@ impl MvtApp {
                         self.queue.extend(filtered);
                         self.queue_index = Some(next_idx);
                         self.save_queue_state();
-                        self.set_toast(format!("Putar Otomatis: {}", next_track.title), false);
+                        self.set_toast(if self.lang == "en" { format!("Autoplay: {}", next_track.title) } else { format!("Putar Otomatis: {}", next_track.title) }, false);
                         self.start_play_track(next_track);
                     } else {
                         self.is_playing = false;
@@ -973,6 +1052,27 @@ impl MvtApp {
                         }
                         Err(e) => {
                             self.set_toast(e, true);
+                        }
+                    }
+                }
+                AppEvent::SilentCookieRefreshed { is_spotify, path } => {
+                    if is_spotify {
+                        self.settings_sp_cookies_draft = path.clone();
+                        self.sp_cookies_path = path.clone();
+                        if let Ok(conn) = self.db.lock() {
+                            let _ = db::set_setting(&conn, "SPOTIFY_COOKIES_PATH", &path);
+                        }
+                    } else {
+                        let (found, has_sap, resolved) = Self::inspect_cookies(&path);
+                        self.cookies_found = found;
+                        self.cookies_has_sapisid = has_sap;
+                        self.cookies_path = resolved.clone();
+                        self.settings_cookies_draft = resolved.clone();
+                        if let Ok(conn) = self.db.lock() {
+                            let _ = db::set_setting(&conn, "YOUTUBE_COOKIES_PATH", &resolved);
+                        }
+                        if found && has_sap {
+                            self.spawn_load_home();
                         }
                     }
                 }
@@ -1281,6 +1381,29 @@ impl MvtApp {
         });
     }
 
+    fn spawn_silent_cookie_refresh(&self) {
+        use crate::backend::login_popup::{refresh_cookies_headless, LoginTarget};
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            if LoginTarget::YouTubeMusic.has_persistent_profile() {
+                if let Ok(p) = refresh_cookies_headless(LoginTarget::YouTubeMusic) {
+                    let _ = tx.send(AppEvent::SilentCookieRefreshed {
+                        is_spotify: false,
+                        path: p.to_string_lossy().to_string(),
+                    });
+                }
+            }
+            if LoginTarget::Spotify.has_persistent_profile() {
+                if let Ok(p) = refresh_cookies_headless(LoginTarget::Spotify) {
+                    let _ = tx.send(AppEvent::SilentCookieRefreshed {
+                        is_spotify: true,
+                        path: p.to_string_lossy().to_string(),
+                    });
+                }
+            }
+        });
+    }
+
     fn auto_detect_cookies(&mut self) {
         if let Some(p) = ytmusic::find_cookies_path("") {
             let path = p.to_string_lossy().to_string();
@@ -1297,7 +1420,7 @@ impl MvtApp {
                 !has_sapi,
             );
         } else {
-            self.set_toast("Tidak ditemukan cookies.txt di lokasi default.", true);
+            self.set_toast(self.tr("Tidak ditemukan cookies.txt di lokasi default.", "No cookies.txt found in the default location."), true);
         }
     }
 
@@ -1309,7 +1432,7 @@ impl MvtApp {
         if let Ok(conn) = self.db.lock() {
             let _ = db::set_setting(&conn, "YOUTUBE_COOKIES_PATH", "");
         }
-        self.set_toast("Cookies YouTube Music dihapus dari pengaturan.", false);
+        self.set_toast(self.tr("Cookies YouTube Music dihapus dari pengaturan.", "YouTube Music cookies removed from settings."), false);
     }
 
     fn remove_sp_cookies(&mut self) {
@@ -1318,7 +1441,7 @@ impl MvtApp {
         if let Ok(conn) = self.db.lock() {
             let _ = db::set_setting(&conn, "SPOTIFY_COOKIES_PATH", "");
         }
-        self.set_toast("Cookies Spotify dihapus dari pengaturan.", false);
+        self.set_toast(self.tr("Cookies Spotify dihapus dari pengaturan.", "Spotify cookies removed from settings."), false);
     }
 
     fn save_settings(&mut self) {
@@ -1351,7 +1474,7 @@ impl MvtApp {
         self.settings_yt_key_draft.clear();
         self.settings_sp_secret_draft.clear();
         self.active_view = ActiveView::Home;
-        self.set_toast("Pengaturan disimpan. Memuat ulang Beranda...", false);
+        self.set_toast(self.tr("Pengaturan disimpan. Memuat ulang Beranda...", "Settings saved. Reloading Home..."), false);
         self.spawn_load_home();
     }
 
@@ -1369,7 +1492,7 @@ impl MvtApp {
         }
         self.new_pl_name.clear();
         self.show_create_playlist = false;
-        self.set_toast(format!("Playlist \"{}\" dibuat.", name), false);
+        self.set_toast(if self.lang == "en" { format!("Playlist \"{}\" created.", name) } else { format!("Playlist \"{}\" dibuat.", name) }, false);
     }
 
     fn spawn_load_home(&mut self) {
@@ -1460,7 +1583,7 @@ impl MvtApp {
             || lower.starts_with("spotify:playlist:")
         {
             self.is_loading_audio = true;
-            self.set_toast("Memuat tautan Spotify...", false);
+            self.set_toast(self.tr("Memuat tautan Spotify...", "Loading Spotify link..."), false);
             let tx = self.tx.clone();
             let http = self.http.clone();
             let sp_id = self.sp_id.clone();
@@ -1496,7 +1619,7 @@ impl MvtApp {
             && (lower.contains("youtube.com") || lower.contains("youtu.be"))
         {
             self.is_loading_audio = true;
-            self.set_toast("Memuat URL YouTube...", false);
+            self.set_toast(self.tr("Memuat URL YouTube...", "Loading YouTube URL..."), false);
             let tx = self.tx.clone();
             let cp = self.cookies_path_opt();
             self.search_query.clear();
@@ -1788,7 +1911,7 @@ impl MvtApp {
                 .map(|e| e.to_string())
         });
         if let Some(e) = save_err {
-            self.set_toast(format!("Gagal menyimpan lirik: {e}"), true);
+            self.set_toast(if self.lang == "en" { format!("Failed to save lyrics: {e}") } else { format!("Gagal menyimpan lirik: {e}") }, true);
             return;
         }
         self.lyrics_key = track_key.to_string();
@@ -1841,7 +1964,7 @@ impl MvtApp {
         self.current_dur = track.duration_sec as f64;
         self.last_sec_int = 0;
         self.scroll_queue_to_active();
-        self.set_toast(format!("Menyiapkan: {}", track.title), false);
+        self.set_toast(if self.lang == "en" { format!("Preparing: {}", track.title) } else { format!("Menyiapkan: {}", track.title) }, false);
         let tx = self.tx.clone();
         let http = self.http.clone();
         let yt_key = self.yt_api_key.clone();
@@ -2096,15 +2219,15 @@ impl MvtApp {
             }
         }
         if inserted {
-            self.set_toast(&format!("Ditambahkan ke playlist \"{}\".", pl_name), false);
+            self.set_toast(if self.lang == "en" { format!("Added to playlist \"{}\".", pl_name) } else { format!("Ditambahkan ke playlist \"{}\".", pl_name) }, false);
         } else {
-            self.set_toast(&format!("Lagu sudah ada di playlist \"{}\".", pl_name), false);
+            self.set_toast(if self.lang == "en" { format!("Track is already in playlist \"{}\".", pl_name) } else { format!("Lagu sudah ada di playlist \"{}\".", pl_name) }, false);
         }
     }
 
     fn add_to_queue(&mut self, track: Track) {
         if self.queue.iter().any(|t| t.track_key == track.track_key) {
-            self.set_toast("Lagu sudah ada di antrean.", false);
+            self.set_toast(self.tr("Lagu sudah ada di antrean.", "Track is already in queue."), false);
             return;
         }
         let title = track.title.clone();
@@ -2113,7 +2236,7 @@ impl MvtApp {
             self.queue_index = Some(0);
         }
         self.save_queue_state();
-        self.set_toast(&format!("Ditambahkan ke antrean: {}", title), false);
+        self.set_toast(if self.lang == "en" { format!("Added to queue: {}", title) } else { format!("Ditambahkan ke antrean: {}", title) }, false);
     }
 
     fn reorder_queue(&mut self, from: usize, to: usize) {
@@ -2169,7 +2292,7 @@ impl MvtApp {
             }
         }
         self.save_queue_state();
-        self.set_toast(&format!("Dihapus dari antrean: {}", removed.title), false);
+        self.set_toast(if self.lang == "en" { format!("Removed from queue: {}", removed.title) } else { format!("Dihapus dari antrean: {}", removed.title) }, false);
     }
 
     fn clear_queue_except_current(&mut self) {
@@ -2178,19 +2301,19 @@ impl MvtApp {
         }
         if let Some(cur) = self.current_track().cloned() {
             if self.queue.len() <= 1 {
-                self.set_toast("Tidak ada lagu lain di antrean.", false);
+                self.set_toast(self.tr("Tidak ada lagu lain di antrean.", "No other tracks in queue."), false);
                 return;
             }
             self.queue = vec![cur];
             self.queue_index = Some(0);
             self.save_queue_state();
             self.scroll_queue_to_active();
-            self.set_toast("Antrean dibersihkan (lagu saat ini tetap diputar).", false);
+            self.set_toast(self.tr("Antrean dibersihkan (lagu saat ini tetap diputar).", "Queue cleared (current track keeps playing)."), false);
         } else {
             self.queue.clear();
             self.queue_index = None;
             self.save_queue_state();
-            self.set_toast("Semua lagu di antrean dihapus.", false);
+            self.set_toast(self.tr("Semua lagu di antrean dihapus.", "All tracks removed from queue."), false);
         }
     }
 
@@ -2216,7 +2339,7 @@ impl MvtApp {
             self.playlist_tracks.clear();
             self.navigate_to(ActiveView::Home);
         }
-        self.set_toast(format!("Playlist \"{}\" dihapus.", pl_name), false);
+        self.set_toast(if self.lang == "en" { format!("Playlist \"{}\" deleted.", pl_name) } else { format!("Playlist \"{}\" dihapus.", pl_name) }, false);
     }
 
     fn remove_track_from_playlist(&mut self, playlist_id: i64, track_key: &str, title: &str) {
@@ -2227,7 +2350,18 @@ impl MvtApp {
                 self.playlist_tracks = db::list_playlist_tracks(&conn, playlist_id).unwrap_or_default();
             }
         }
-        self.set_toast(format!("Dihapus dari playlist: {}", title), false);
+        self.set_toast(if self.lang == "en" { format!("Removed from playlist: {}", title) } else { format!("Dihapus dari playlist: {}", title) }, false);
+    }
+
+    fn open_shelf_item_by_index(&mut self, s_idx: usize, i_idx: usize) {
+        let pair = self.home_data.as_ref().and_then(|hd| {
+            let shelf = hd.shelves.get(s_idx)?;
+            let item = shelf.items.get(i_idx)?.clone();
+            Some((item, shelf.items.clone()))
+        });
+        if let Some((item, all)) = pair {
+            self.open_shelf_item(&item, &all);
+        }
     }
 
     fn open_shelf_item(&mut self, item: &ShelfItem, all_items: &[ShelfItem]) {
@@ -2307,7 +2441,7 @@ impl MvtApp {
                 return;
             }
             if self.cookies_path.is_empty() || !PathBuf::from(&self.cookies_path).exists() {
-                self.set_toast("cookies.txt belum tersedia. Atur di Pengaturan.", true);
+                self.set_toast(self.tr("cookies.txt belum tersedia. Atur di Pengaturan.", "cookies.txt is not set yet. Configure it in Settings."), true);
                 return;
             }
             self.navigate_to(ActiveView::YtmBrowse);
@@ -2699,7 +2833,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v3.10.22")),
+                            .child(div().text_color(t.text_muted).child("v3.11.0")),
                     ),
             )
     }
@@ -2978,9 +3112,15 @@ impl MvtApp {
                                 this.lite_mode = !this.lite_mode;
                                 this.set_toast(
                                     if this.lite_mode {
-                                        "Mode Lite aktif (hemat RAM/GPU)."
+                                        this.tr(
+                                            "Mode Lite aktif (hemat RAM/GPU).",
+                                            "Lite Mode enabled (low RAM/GPU).",
+                                        )
                                     } else {
-                                        "Mode Normal aktif."
+                                        this.tr(
+                                            "Mode Normal aktif.",
+                                            "Normal Mode enabled.",
+                                        )
                                     },
                                     false,
                                 );
@@ -3076,57 +3216,46 @@ impl MvtApp {
                                     cx.notify();
                                 }))
                                 .child(icon("icons/alert.svg", 14.0, t.accent_amber))
-                                .child("Cookies belum siap"),
+                                .child(self.tr("Cookies belum siap", "Cookies not ready")),
                         )
                     })
                     .child({
-                        let phase = (self.anim_tick % 3) as usize;
-                        let refresh_colors = [t.accent_rose, t.accent_amber, t.accent_teal];
-                        let active_col = refresh_colors[phase];
+                        let pal = crate::theme::palette_by_id(&self.theme_id);
+                        let opp_u32 = crate::theme::opposite_contrast_u32(pal.c1);
+                        let opp_color = crate::theme::rgb_with_alpha(opp_u32, 0xff);
+                        let opp_border = crate::theme::rgb_with_alpha(opp_u32, 0xb8);
+                        let opp_bg = crate::theme::rgb_with_alpha(opp_u32, 0x24);
+                        let spin_rad = (self.splash_start.elapsed().as_secs_f32()
+                            * std::f32::consts::TAU
+                            * 1.35)
+                            .rem_euclid(std::f32::consts::TAU);
                         div()
                             .id("btn-refresh")
                             .cursor_pointer()
                             .h(px(34.0))
-                            .px(px(if self.home_loading { 10.0 } else { 0.0 }))
-                            .w(px(if self.home_loading { 56.0 } else { 34.0 }))
-                            .rounded_xl()
+                            .w(px(34.0))
+                            .rounded_full()
                             .bg(if self.home_loading {
-                                rgba(0x9040c028)
+                                opp_bg
                             } else {
                                 t.bg_card
                             })
                             .border_1()
                             .border_color(if self.home_loading {
-                                active_col
+                                opp_border
                             } else {
                                 t.border
                             })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap_1()
-                            .hover(|s| s.bg(t.bg_card_hover).border_color(t.accent_rose))
+                            .hover(|s| s.bg(t.bg_card_hover).border_color(t.border_strong))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.spawn_load_home();
                                 cx.notify();
                             }))
                             .child(if self.home_loading {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .children((0..3).map(|i| {
-                                        let on = i == phase;
-                                        div()
-                                            .w(px(if on { 7.0 } else { 5.0 }))
-                                            .h(px(if on { 7.0 } else { 5.0 }))
-                                            .rounded_full()
-                                            .bg(if on {
-                                                refresh_colors[i]
-                                            } else {
-                                                rgba(0xffffff33)
-                                            })
-                                    }))
+                                icon_rotated("icons/refresh.svg", 15.0, opp_color, spin_rad)
                                     .into_any_element()
                             } else {
                                 icon("icons/refresh.svg", 15.0, t.text_muted).into_any_element()
@@ -3351,7 +3480,7 @@ impl MvtApp {
                                     window.focus(&this.settings_focus, cx);
                                     cx.notify();
                                 }))
-                                .child("Atur"),
+                                .child(self.tr("Atur", "Configure")),
                         ),
                 );
             }
@@ -3362,9 +3491,9 @@ impl MvtApp {
                 if let Some(cur) = self.current_track().cloned() {
                     Some((
                         if self.is_playing {
-                            "SEDANG DIPUTAR".into()
+                            self.tr("SEDANG DIPUTAR", "NOW PLAYING").into()
                         } else {
-                            "DIJEDA".into()
+                            self.tr("DIJEDA", "PAUSED").into()
                         },
                         cur.title,
                         cur.artist,
@@ -3378,7 +3507,7 @@ impl MvtApp {
                             .find(|it| it.kind == "track" && it.video_id.is_some())
                             .map(|it| {
                                 (
-                                    "SOROTAN AKUN ANDA".into(),
+                                    self.tr("SOROTAN AKUN ANDA", "ACCOUNT SPOTLIGHT").into(),
                                     it.title.clone(),
                                     it.subtitle.clone(),
                                     it.thumbnail.clone(),
@@ -3396,9 +3525,8 @@ impl MvtApp {
                 let shelf_src_thumb = shelf_src.clone();
                 let shelf_src_title = shelf_src.clone();
                 let shelf_src_btn = shelf_src.clone();
-                let h_tick = self.anim_tick as f32;
-                // Smooth seamless sheen matching Tauri sb-hero-sheen (9s ease-in-out cycle)
-                let raw_t = (h_tick * 0.010).rem_euclid(1.0);
+                // Smooth seamless sheen matching Tauri sb-hero-sheen (9s ease-in-out cycle, time-based)
+                let raw_t = (self.splash_start.elapsed().as_secs_f32() / 9.0).rem_euclid(1.0);
                 let eased = 0.5 - 0.5 * (raw_t * std::f32::consts::PI).cos();
                 let sheen_left = -0.45 + eased * 1.45;
 
@@ -3661,7 +3789,6 @@ impl MvtApp {
         if let Some(hd) = &self.home_data {
             if !hd.shelves.is_empty() {
                 for (s_idx, shelf) in hd.shelves.iter().enumerate() {
-                    let items = shelf.items.clone();
                     let total_items = shelf.items.len();
                     let is_expanded = self.home_expanded_shelves.contains(&s_idx);
                     let visible_items = if is_expanded {
@@ -3682,8 +3809,6 @@ impl MvtApp {
                             let mut row = div().w_full().min_w(px(0.0)).flex().gap_3();
                             for (c_idx, item) in chunk.iter().enumerate() {
                                 let i_idx = r_idx * 3 + c_idx;
-                                let it = item.clone();
-                                let all = items.clone();
                                 let thumb_path = self
                                     .thumbs
                                     .get_or_fetch(&item.thumbnail, self.thumb_cb());
@@ -3706,7 +3831,7 @@ impl MvtApp {
                                         .items_center()
                                         .gap_3()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_shelf_item(&it, &all);
+                                            this.open_shelf_item_by_index(s_idx, i_idx);
                                             cx.notify();
                                         }))
                                         .child(
@@ -3773,8 +3898,6 @@ impl MvtApp {
                             let mut row = div().w_full().min_w(px(0.0)).flex().gap_4();
                             for (c_idx, item) in chunk.iter().enumerate() {
                                 let i_idx = r_idx * 6 + c_idx;
-                                let it = item.clone();
-                                let all = items.clone();
                                 let thumb_path = self
                                     .thumbs
                                     .get_or_fetch(&item.thumbnail, self.thumb_cb());
@@ -3802,7 +3925,7 @@ impl MvtApp {
                                         .flex_col()
                                         .gap_2()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_shelf_item(&it, &all);
+                                            this.open_shelf_item_by_index(s_idx, i_idx);
                                             cx.notify();
                                         }))
                                         .child(
@@ -4350,99 +4473,136 @@ impl MvtApp {
                                     .child(self.tr("Muat Ulang", "Refresh")),
                             ),
                     )
-                    .child(
+                    .child({
+                        let audio_open = self.audio_dropdown_open;
+                        let selected_label = if is_default {
+                            self.tr("Default Sistem", "System Default").to_string()
+                        } else {
+                            active_dev.clone()
+                        };
                         div()
                             .flex()
-                            .flex_wrap()
-                            .gap_2()
+                            .flex_col()
+                            .gap_1p5()
                             .child(
                                 div()
-                                    .id("set-audio-default")
+                                    .id("set-audio-dropdown-toggle")
                                     .cursor_pointer()
+                                    .w_full()
                                     .px_3p5()
-                                    .py_2()
+                                    .py_2p5()
                                     .rounded_xl()
+                                    .bg(t.bg_card)
                                     .border_1()
-                                    .border_color(if is_default {
-                                        t.accent_teal
-                                    } else {
-                                        t.border
-                                    })
-                                    .bg(if is_default {
-                                        rgba(0x14b8a626)
-                                    } else {
-                                        t.bg_card
-                                    })
+                                    .border_color(if audio_open { t.accent_teal } else { t.border_strong })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
                                     .text_xs()
-                                    .font_weight(if is_default {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_default {
-                                        t.text
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .hover(|s| s.bg(t.bg_card_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_audio_output_device(String::new());
+                                        this.audio_dropdown_open = !this.audio_dropdown_open;
                                         cx.notify();
                                     }))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(self.tr("Default Sistem", "System Default"))
-                                    .when(is_default, |el| {
-                                        el.child(div().text_color(t.accent_teal).child("✓"))
-                                    }),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(t.accent_teal))
+                                            .child(selected_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.text_muted)
+                                            .child(if audio_open { "▴" } else { "▾" }),
+                                    ),
                             )
-                            .children(devices.into_iter().enumerate().map(|(idx, dev_name)| {
-                                let is_active = !is_default
-                                    && active_dev.trim().eq_ignore_ascii_case(dev_name.trim());
-                                let dev_for_click = dev_name.clone();
-                                div()
-                                    .id(SharedString::from(format!("set-audio-dev-{}", idx)))
-                                    .cursor_pointer()
-                                    .px_3p5()
-                                    .py_2()
-                                    .rounded_xl()
-                                    .border_1()
-                                    .border_color(if is_active {
-                                        t.accent_teal
-                                    } else {
-                                        t.border
-                                    })
-                                    .bg(if is_active {
-                                        rgba(0x14b8a626)
-                                    } else {
-                                        t.bg_card
-                                    })
-                                    .text_xs()
-                                    .font_weight(if is_active {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_active {
-                                        t.text
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_audio_output_device(dev_for_click.clone());
-                                        cx.notify();
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(dev_name)
-                                    .when(is_active, |el| {
-                                        el.child(div().text_color(t.accent_teal).child("✓"))
-                                    })
-                            })),
-                    )
+                            .when(audio_open, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .p_1p5()
+                                        .rounded_xl()
+                                        .bg(t.bg_surface)
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("set-audio-default")
+                                                .cursor_pointer()
+                                                .w_full()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_lg()
+                                                .bg(if is_default { rgba(0x14b8a626) } else { rgba(0x00000000) })
+                                                .border_1()
+                                                .border_color(if is_default { t.accent_teal } else { rgba(0x00000000) })
+                                                .text_xs()
+                                                .font_weight(if is_default {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_default { t.text } else { t.text_muted })
+                                                .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_audio_output_device(String::new());
+                                                    this.audio_dropdown_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(self.tr("Default Sistem", "System Default"))
+                                                .when(is_default, |el| {
+                                                    el.child(div().text_color(t.accent_teal).child("✓"))
+                                                }),
+                                        )
+                                        .children(devices.into_iter().enumerate().map(|(idx, dev_name)| {
+                                            let is_active = !is_default
+                                                && active_dev.trim().eq_ignore_ascii_case(dev_name.trim());
+                                            let dev_for_click = dev_name.clone();
+                                            div()
+                                                .id(SharedString::from(format!("set-audio-dev-{}", idx)))
+                                                .cursor_pointer()
+                                                .w_full()
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_lg()
+                                                .bg(if is_active { rgba(0x14b8a626) } else { rgba(0x00000000) })
+                                                .border_1()
+                                                .border_color(if is_active { t.accent_teal } else { rgba(0x00000000) })
+                                                .text_xs()
+                                                .font_weight(if is_active {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_active { t.text } else { t.text_muted })
+                                                .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_audio_output_device(dev_for_click.clone());
+                                                    this.audio_dropdown_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(dev_name)
+                                                .when(is_active, |el| {
+                                                    el.child(div().text_color(t.accent_teal).child("✓"))
+                                                })
+                                        })),
+                                )
+                            })
+                    })
                     .when(saved_missing, |el| {
                         let note = if self.lang == "en" {
                             format!(
@@ -4622,6 +4782,20 @@ impl MvtApp {
             )
             .child({
                 let active_id = self.theme_id.clone();
+                let grad_open = self.theme_grad_dropdown_open;
+                let solid_open = self.theme_solid_dropdown_open;
+                let active_grad = crate::theme::GRADIENT_PALETTES
+                    .iter()
+                    .find(|p| p.id == active_id);
+                let active_solid = crate::theme::SOLID_PALETTES
+                    .iter()
+                    .find(|p| p.id == active_id);
+                let grad_trigger_label = active_grad
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| self.tr("Pilih tema gradasi...", "Select gradient theme..."));
+                let solid_trigger_label = active_solid
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| self.tr("Pilih warna basic...", "Select basic color..."));
                 let grad_items = crate::theme::GRADIENT_PALETTES.iter().map(|p| {
                     let pid = p.id;
                     let pname = p.name;
@@ -4632,56 +4806,67 @@ impl MvtApp {
                     div()
                         .id(SharedString::from(format!("theme-{}", pid)))
                         .cursor_pointer()
-                        .w(px(148.0))
-                        .p_2p5()
-                        .rounded_xl()
-                        .bg(if is_active { t.bg_card_hover } else { t.bg_card })
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(if is_active { t.bg_card_hover } else { rgba(0x00000000) })
                         .border_1()
-                        .border_color(if is_active { c1 } else { t.border })
+                        .border_color(if is_active { c1 } else { rgba(0x00000000) })
                         .flex()
-                        .flex_col()
-                        .gap_1p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
                         .hover(|s| s.bg(t.bg_card_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.theme_id = pid.to_string();
+                            this.theme_grad_dropdown_open = false;
                             if let Ok(conn) = this.db.lock() {
                                 let _ = db::set_setting(&conn, "THEME_ID", pid);
                             }
                             let pal = crate::theme::palette_by_id(pid);
                             crate::tray::set_bar_colors(pal.bar_5_colors_u32());
-                            this.set_toast(format!("Tema diterapkan: {}", pname), false);
+                            let msg = if this.lang == "en" {
+                                format!("Theme applied: {}", pname)
+                            } else {
+                                format!("Tema diterapkan: {}", pname)
+                            };
+                            this.set_toast(msg, false);
                             cx.notify();
                         }))
                         .child(
                             div()
-                                .h(px(14.0))
-                                .w_full()
-                                .rounded_md()
-                                .bg(linear_gradient(
-                                    90.0,
-                                    linear_color_stop(c1, 0.0),
-                                    linear_color_stop(c3, 1.0),
-                                ))
-                                .border_1()
-                                .border_color(crate::theme::rgb_with_alpha(p.c2, 0x44)),
-                        )
-                        .child(
-                            div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .text_xs()
-                                .text_color(if is_active { t.text } else { t.text_muted })
-                                .font_weight(if is_active {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .child(pname)
-                                .when(is_active, |el| {
-                                    el.child(div().text_color(c2).child("✓"))
-                                }),
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(14.0))
+                                        .rounded_full()
+                                        .bg(linear_gradient(
+                                            90.0,
+                                            linear_color_stop(c1, 0.0),
+                                            linear_color_stop(c3, 1.0),
+                                        ))
+                                        .border_1()
+                                        .border_color(crate::theme::rgb_with_alpha(p.c2, 0x66)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if is_active { t.text } else { t.text_muted })
+                                        .font_weight(if is_active {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .child(pname),
+                                ),
                         )
+                        .when(is_active, |el| {
+                            el.child(div().text_xs().text_color(c2).child("✓"))
+                        })
                 });
                 let solid_items = crate::theme::SOLID_PALETTES.iter().map(|p| {
                     let pid = p.id;
@@ -4691,33 +4876,48 @@ impl MvtApp {
                     div()
                         .id(SharedString::from(format!("theme-{}", pid)))
                         .cursor_pointer()
-                        .w(px(148.0))
-                        .p_2p5()
-                        .rounded_xl()
-                        .bg(if is_active { t.bg_card_hover } else { t.bg_card })
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(if is_active { t.bg_card_hover } else { rgba(0x00000000) })
                         .border_1()
-                        .border_color(if is_active { c1 } else { t.border })
+                        .border_color(if is_active { c1 } else { rgba(0x00000000) })
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_3()
                         .hover(|s| s.bg(t.bg_card_hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.theme_id = pid.to_string();
+                            this.theme_solid_dropdown_open = false;
                             if let Ok(conn) = this.db.lock() {
                                 let _ = db::set_setting(&conn, "THEME_ID", pid);
                             }
                             let pal = crate::theme::palette_by_id(pid);
                             crate::tray::set_bar_colors(pal.bar_5_colors_u32());
-                            this.set_toast(format!("Tema diterapkan: {}", pname), false);
+                            let msg = if this.lang == "en" {
+                                format!("Theme applied: {}", pname)
+                            } else {
+                                format!("Tema diterapkan: {}", pname)
+                            };
+                            this.set_toast(msg, false);
                             cx.notify();
                         }))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(c1))
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded_full()
+                                        .bg(c1)
+                                        .border_1()
+                                        .border_color(rgba(0xffffff44)),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -4767,29 +4967,160 @@ impl MvtApp {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_muted)
-                                    .child("10 Kombinasi Gradasi"),
+                                    .child(self.tr(
+                                        "Tema Gradasi (16 Kombinasi)",
+                                        "Gradient Themes (16 Combinations)",
+                                    )),
                             )
-                            .child(div().flex().flex_wrap().gap_2().children(grad_items)),
+                            .child(
+                                div()
+                                    .id("theme-grad-dropdown-toggle")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded_xl()
+                                    .bg(t.bg_card)
+                                    .border_1()
+                                    .border_color(if grad_open { t.accent_rose } else { t.border_strong })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if active_grad.is_some() { t.text } else { t.text_muted })
+                                    .hover(|s| s.bg(t.bg_card_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.theme_grad_dropdown_open = !this.theme_grad_dropdown_open;
+                                        if this.theme_grad_dropdown_open {
+                                            this.theme_solid_dropdown_open = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .when_some(active_grad, |el, p| {
+                                                let c1 = crate::theme::rgb_with_alpha(p.c1, 0xff);
+                                                let c3 = crate::theme::rgb_with_alpha(p.c3, 0xff);
+                                                el.child(
+                                                    div()
+                                                        .w(px(32.0))
+                                                        .h(px(12.0))
+                                                        .rounded_full()
+                                                        .bg(linear_gradient(
+                                                            90.0,
+                                                            linear_color_stop(c1, 0.0),
+                                                            linear_color_stop(c3, 1.0),
+                                                        )),
+                                                )
+                                            })
+                                            .child(grad_trigger_label),
+                                    )
+                                    .child(div().text_color(t.text_muted).child(if grad_open { "▴" } else { "▾" })),
+                            )
+                            .when(grad_open, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .p_1p5()
+                                        .rounded_xl()
+                                        .bg(t.bg_surface)
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(grad_items),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_muted)
-                                    .child("10 Warna Dasar (Non-Gradasi)"),
+                                    .child(self.tr(
+                                        "Warna Dasar / Basic (16 Warna)",
+                                        "Basic / Solid Colors (16 Colors)",
+                                    )),
                             )
-                            .child(div().flex().flex_wrap().gap_2().children(solid_items)),
+                            .child(
+                                div()
+                                    .id("theme-solid-dropdown-toggle")
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px_3p5()
+                                    .py_2p5()
+                                    .rounded_xl()
+                                    .bg(t.bg_card)
+                                    .border_1()
+                                    .border_color(if solid_open { t.accent_teal } else { t.border_strong })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if active_solid.is_some() { t.text } else { t.text_muted })
+                                    .hover(|s| s.bg(t.bg_card_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.theme_solid_dropdown_open = !this.theme_solid_dropdown_open;
+                                        if this.theme_solid_dropdown_open {
+                                            this.theme_grad_dropdown_open = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .when_some(active_solid, |el, p| {
+                                                let c1 = crate::theme::rgb_with_alpha(p.c1, 0xff);
+                                                el.child(
+                                                    div()
+                                                        .w(px(14.0))
+                                                        .h(px(14.0))
+                                                        .rounded_full()
+                                                        .bg(c1)
+                                                        .border_1()
+                                                        .border_color(rgba(0xffffff44)),
+                                                )
+                                            })
+                                            .child(solid_trigger_label),
+                                    )
+                                    .child(div().text_color(t.text_muted).child(if solid_open { "▴" } else { "▾" })),
+                            )
+                            .when(solid_open, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .p_1p5()
+                                        .rounded_xl()
+                                        .bg(t.bg_surface)
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children(solid_items),
+                                )
+                            }),
                     )
             })
             .child(
@@ -9138,16 +9469,19 @@ impl Render for MvtApp {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(rgba(text_main))
                                     .child(if self.home_loading {
-                                        "Memuat rekomendasi terbaru..."
+                                        self.tr(
+                                            "Memuat rekomendasi terbaru...",
+                                            "Loading latest recommendations...",
+                                        )
                                     } else {
-                                        "Siap diputar"
+                                        self.tr("Siap diputar", "Ready to play")
                                     }),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgba(text_sub))
-                                    .child("Klik untuk melewati"),
+                                    .child(self.tr("Klik untuk melewati", "Click to skip")),
                             ),
                     ),
             );
