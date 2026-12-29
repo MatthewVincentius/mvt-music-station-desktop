@@ -336,6 +336,7 @@ pub struct MvtApp {
     logging_in_sp: bool,
 
     show_create_playlist: bool,
+    rename_playlist_id: Option<i64>,
     add_to_playlist_track: Option<Track>,
     new_pl_name: String,
     new_pl_focus: FocusHandle,
@@ -540,6 +541,7 @@ impl MvtApp {
             logging_in_ytm: false,
             logging_in_sp: false,
             show_create_playlist: false,
+            rename_playlist_id: None,
             add_to_playlist_track: None,
             new_pl_name: String::new(),
             new_pl_focus: cx.focus_handle(),
@@ -1551,6 +1553,23 @@ impl MvtApp {
     fn create_playlist(&mut self) {
         let name = self.new_pl_name.trim().to_string();
         if name.is_empty() {
+            return;
+        }
+        if let Some(pl_id) = self.rename_playlist_id.take() {
+            if let Ok(conn) = self.db.lock() {
+                let _ = db::rename_playlist(&conn, pl_id, &name);
+                self.playlists = db::list_playlists(&conn).unwrap_or_default();
+            }
+            self.new_pl_name.clear();
+            self.show_create_playlist = false;
+            self.set_toast(
+                if self.lang == "en" {
+                    format!("Playlist renamed to \"{}\".", name)
+                } else {
+                    format!("Playlist diubah menjadi \"{}\".", name)
+                },
+                false,
+            );
             return;
         }
         if let Ok(conn) = self.db.lock() {
@@ -2626,64 +2645,24 @@ impl MvtApp {
             .child(
                 div()
                     .px_4()
-                    .py_4()
+                    .py_3p5()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap_3()
+                    .gap_1()
                     .border_b_1()
                     .border_color(t.border)
                     .child(
-                        div()
-                            .relative()
-                            .flex_shrink_0()
-                            .rounded_xl()
-                            .shadow(vec![
-                                BoxShadow {
-                                    color: rgba(0xec489978).into(),
-                                    offset: point(px(-2.0), px(6.0)),
-                                    blur_radius: px(24.0),
-                                    spread_radius: px(-4.0),
-                                    inset: false,
-                                },
-                                BoxShadow {
-                                    color: rgba(0x30c0e038).into(),
-                                    offset: point(px(4.0), px(6.0)),
-                                    blur_radius: px(18.0),
-                                    spread_radius: px(-5.0),
-                                    inset: false,
-                                },
-                            ])
-                            .child(
-                                div()
-                                    .w(px(40.0))
-                                    .h(px(40.0))
-                                    .rounded_xl()
-                                    .overflow_hidden()
-                                    .child(
-                                        img(self.icon_path.clone())
-                                            .size_full()
-                                            .object_fit(ObjectFit::Cover),
-                                    ),
-                            ),
+                        img(self.logo_path.clone())
+                            .h(px(46.0))
+                            .w_full()
+                            .object_fit(ObjectFit::Contain),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child("MVT Music"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(t.text_dim)
-                                    .child("Made by Matthew Vincentius"),
-                            ),
+                            .text_size(px(10.0))
+                            .text_color(t.text_dim)
+                            .child("Made by Matthew Vincentius"),
                     ),
             )
             .child(
@@ -2918,7 +2897,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v4.0.6")),
+                            .child(div().text_color(t.text_muted).child("v4.0.7")),
                     ),
             )
     }
@@ -2964,20 +2943,9 @@ impl MvtApp {
             .gap_5()
             .child(
                 div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .child(
-                        img(self.logo_path.clone())
-                            .h(px(48.0))
-                            .object_fit(ObjectFit::Contain),
-                    ),
-            )
-            .child(
-                div()
                     .id("search-box")
                     .flex_1()
-                    .max_w(px(480.0))
+                    .max_w(px(560.0))
                     .h(px(40.0))
                     .px_4()
                     .rounded_full()
@@ -9417,30 +9385,63 @@ impl Render for MvtApp {
                                 .text_color(t.text)
                                 .child(format!("{} ({} lagu)", pl_name, list.len())),
                         )
-                        .child(
+                        .child({
+                            let pl_name_btn = pl_name.clone();
                             div()
-                                .id(SharedString::from(format!("pl-header-del-{}", pl_id)))
-                                .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
-                                .px_3()
-                                .py_1p5()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(t.accent_rose)
-                                .bg(t.accent_rose_soft)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(t.text)
-                                .hover(|s| s.opacity(0.88))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_playlist(pl_id);
-                                    cx.notify();
-                                }))
-                                .child(icon("icons/close.svg", 12.0, t.accent_rose))
-                                .child("Hapus Playlist"),
-                        ),
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pl-header-rename-{}", pl_id)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_xl()
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .bg(t.bg_card)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .hover(|s| s.opacity(0.88))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.rename_playlist_id = Some(pl_id);
+                                            this.new_pl_name = pl_name_btn.clone();
+                                            this.show_create_playlist = true;
+                                            window.focus(&this.new_pl_focus, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Ubah Nama"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pl-header-del-{}", pl_id)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded_xl()
+                                        .border_1()
+                                        .border_color(t.accent_rose)
+                                        .bg(t.accent_rose_soft)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .hover(|s| s.opacity(0.88))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_playlist(pl_id);
+                                            cx.notify();
+                                        }))
+                                        .child(icon("icons/close.svg", 12.0, t.accent_rose))
+                                        .child("Hapus Playlist"),
+                                )
+                        }),
                 );
                 if list.is_empty() {
                     col = col.child(
@@ -10036,12 +10037,14 @@ impl Render for MvtApp {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_create_playlist = false;
+                        this.rename_playlist_id = None;
                         cx.notify();
                     }))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                         let key = ev.keystroke.key.as_str();
                         if key == "escape" {
                             this.show_create_playlist = false;
+                            this.rename_playlist_id = None;
                         } else if key == "enter" {
                             this.create_playlist();
                         } else if key == "backspace" {
@@ -10077,7 +10080,11 @@ impl Render for MvtApp {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.text)
-                                    .child("Buat Playlist Baru"),
+                                    .child(if self.rename_playlist_id.is_some() {
+                                        "Ubah Nama Playlist"
+                                    } else {
+                                        "Buat Playlist Baru"
+                                    }),
                             )
                             .child(
                                 div()
@@ -10115,6 +10122,7 @@ impl Render for MvtApp {
                                             .text_color(t.text_muted)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_create_playlist = false;
+                                                this.rename_playlist_id = None;
                                                 cx.notify();
                                             }))
                                             .child("Batal"),
@@ -10138,7 +10146,11 @@ impl Render for MvtApp {
                                                 this.create_playlist();
                                                 cx.notify();
                                             }))
-                                            .child("Buat"),
+                                            .child(if self.rename_playlist_id.is_some() {
+                                                "Simpan"
+                                            } else {
+                                                "Buat"
+                                            }),
                                     ),
                             ),
                     ),

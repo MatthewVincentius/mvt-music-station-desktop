@@ -197,6 +197,13 @@ pub fn delete_playlist(conn: &Connection, playlist_id: i64) -> Result<usize> {
     conn.execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])
 }
 
+pub fn rename_playlist(conn: &Connection, playlist_id: i64, new_name: &str) -> Result<usize> {
+    conn.execute(
+        "UPDATE playlists SET name = ?1 WHERE id = ?2",
+        params![new_name.trim(), playlist_id],
+    )
+}
+
 pub fn remove_track_from_playlist(
     conn: &Connection,
     playlist_id: i64,
