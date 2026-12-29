@@ -1,0 +1,514 @@
+use super::*;
+use lyrics::{LyricLine, LyricsResult};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+type Result<T> = std::result::Result<T, String>;
+const BIN: &str =
+    "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip";
+const MODEL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin";
+const EXE: &str = "Release/whisper-cli.exe";
+fn folder() -> PathBuf {
+    default_db_path().with_file_name("whisper-1.9.2")
+}
+pub fn ready() -> bool {
+    let dir = folder();
+    dir.join(EXE).is_file() && dir.join("tiny.bin").is_file()
+}
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn check(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        Err("Cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+async fn download(
+    client: &Client,
+    url: &str,
+    hash: &str,
+    path: &Path,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut res = client
+        .get(url)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .map_err(err)?
+        .error_for_status()
+        .map_err(err)?;
+    let tmp = path.with_extension("part");
+    let mut f = fs::File::create(&tmp).map_err(err)?;
+    let mut digest = Sha256::new();
+    let mut bytes = 0;
+    while let Some(chunk) = res.chunk().await.map_err(err)? {
+        check(stop)?;
+        bytes += chunk.len();
+        if bytes > 34_000_000 {
+            return Err("Model size".into());
+        }
+        digest.update(&chunk);
+        f.write_all(&chunk).map_err(err)?;
+    }
+    drop(f);
+    if digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        != hash
+    {
+        return Err("SHA-256 mismatch".into());
+    }
+    fs::rename(tmp, path).map_err(err)
+}
+pub async fn setup(client: &Client, stop: &AtomicBool) -> Result<()> {
+    if !cfg!(all(windows, target_arch = "x86_64")) {
+        return Err("Windows x64 only".into());
+    }
+    let dir = folder();
+    fs::create_dir_all(&dir).map_err(err)?;
+    if !dir.join(EXE).is_file() {
+        let zip = dir.join("runtime.zip");
+        download(
+            client,
+            BIN,
+            "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a",
+            &zip,
+            stop,
+        )
+        .await?;
+        let mut archive = zip::ZipArchive::new(fs::File::open(&zip).map_err(err)?).map_err(err)?;
+        let dest = dir.join("Release");
+        fs::create_dir_all(&dest).map_err(err)?;
+        for i in 0..archive.len() {
+            check(stop)?;
+            let mut entry = archive.by_index(i).map_err(err)?;
+            let Some(p) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(name) = p.file_name() else { continue };
+            if p.extension().is_some_and(|x| x == "dll") || p == Path::new(EXE) {
+                let out = if p == Path::new(EXE) {
+                    dir.join("cli.tmp")
+                } else {
+                    dest.join(name)
+                };
+                io::copy(&mut entry, &mut fs::File::create(out).map_err(err)?).map_err(err)?;
+            }
+        }
+        drop(archive);
+        let _ = fs::remove_file(zip);
+        fs::rename(dir.join("cli.tmp"), dir.join(EXE)).map_err(err)?;
+    }
+    if !dir.join("tiny.bin").is_file() {
+        download(
+            client,
+            MODEL,
+            "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
+            &dir.join("tiny.bin"),
+            stop,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn over_budget(child: &std::process::Child) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        faults: u32,
+        peak: usize,
+        working: usize,
+        rest: [usize; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetProcessMemoryInfo(h: isize, p: *mut Counters, n: u32) -> i32;
+    }
+    let rss = |h| unsafe {
+        let mut c = Counters::default();
+        if K32GetProcessMemoryInfo(h, &mut c, std::mem::size_of::<Counters>() as u32) == 0 {
+            return 0;
+        }
+        c.working
+    };
+    let total = rss(-1) + rss(child.as_raw_handle() as isize);
+    #[cfg(test)]
+    TEST_PEAK.fetch_max(total, Ordering::Relaxed);
+    total > 148 * 1024 * 1024
+}
+#[cfg(test)]
+static TEST_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn run(mut cmd: Command, stop: &AtomicBool) -> Result<()> {
+    check(stop)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000 | 0x40); // No console, idle priority
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(err)?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) => return Err(format!("AI: {s}")),
+            Ok(None) => (),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err(e));
+            }
+        }
+        #[cfg(windows)]
+        let high = over_budget(&child);
+        #[cfg(not(windows))]
+        let high = false;
+        if high || stop.load(Ordering::Relaxed) || start.elapsed().as_secs() > 40 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if high {
+                "AI: RAM limit (148 MiB)"
+            } else {
+                "AI stopped"
+            }
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for name in ["part.wav", "part.json"] {
+            let _ = fs::remove_file(self.0.join(name));
+        }
+    }
+}
+
+pub fn analyze(
+    path: PathBuf,
+    duration: f64,
+    mut data: LyricsResult,
+    stop: Arc<AtomicBool>,
+    progress: Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<LyricsResult> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().map_err(err)?;
+    check(&stop)?;
+    if !(1.0..=1800.).contains(&duration) || data.lines.len() > 800 {
+        return Err("AI: duration / lyrics limit".into());
+    }
+    let dir = folder();
+    let _scratch = Scratch(dir.clone());
+    let ffmpeg = ytdlp::find_ffmpeg_path().ok_or("FFmpeg")?;
+    trim_working_set();
+    let mut lang = lyrics::language(&data.lines);
+    if data.source == "Tersimpan"
+        && matches!(lang, "auto" | "en")
+        && lyrics::looks_like_romaji(&data.lines)
+    {
+        lang = "ja";
+    }
+
+    let mut heard = vec![];
+    let mut live = live::Recording::default();
+    for start in (0..duration.ceil() as usize).step_by(10) {
+        progress.store(start * 100 / duration.ceil() as usize, Ordering::Relaxed);
+        let mut decode = Command::new(&ffmpeg);
+        decode
+            .current_dir(&dir)
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-ss",
+                &start.to_string(),
+                "-i",
+            ])
+            .arg(&path)
+            .args([
+                "-t", "10", "-vn", "-ac", "1", "-ar", "16000", "-y", "part.wav",
+            ]);
+        run(decode, &stop)?;
+        if fs::metadata(dir.join("part.wav")).map_err(err)?.len() < 3200 {
+            break;
+        }
+        live.energy(&fs::read(dir.join("part.wav")).map_err(err)?);
+        let mut cli = Command::new(dir.join(EXE));
+        cli.current_dir(&dir).args([
+            "-m", "tiny.bin", "-f", "part.wav", "-ojf", "-of", "part", "-t", "1", "-bs", "1",
+            "-bo", "1", "-nf", "-ng", "-ac", "550", "-l", lang, "-ml", "32", "-sow",
+        ]);
+        run(cli, &stop)?;
+        let raw = fs::read(dir.join("part.json")).map_err(err)?;
+        let v = whisper_json(&raw)?;
+        live.capture(&v, start as f64);
+        for seg in v["transcription"].as_array().ok_or("AI JSON")? {
+            for token in seg["tokens"].as_array().into_iter().flatten() {
+                let text = token["text"].as_str().unwrap_or("");
+                let Some(ms) = token["offsets"]["from"].as_f64() else {
+                    continue;
+                };
+                if text.starts_with("[_")
+                    || !(0.0..10000.0).contains(&ms)
+                    || token["p"].as_f64().unwrap_or(0.) < 0.12
+                {
+                    continue;
+                }
+                heard.extend(norm(text).map(|c| (c, start as f64 + ms / 1000.)));
+            }
+        }
+    }
+    check(&stop)?;
+    if data.source == "Tersimpan" {
+        if lang == "ja" || lang == "en" || lang == "auto" {
+            live.custom(&mut data.lines, &stop)?;
+        } else {
+            let previous = data.lines.clone();
+            align(&mut data.lines, &heard)?;
+            if previous
+                .iter()
+                .zip(&data.lines)
+                .any(|(a, b)| a.time_sec.is_some() && b.time_sec.is_none())
+            {
+                return Err("No reliable match".into());
+            }
+        }
+    } else if matches!(data.source.as_str(), "LRCLIB" | "Whisper")
+        && lang == "ja"
+        && data.lines.iter().filter(|l| l.time_sec.is_some()).count() >= 6
+    {
+        data.lines = live.sync(&data.lines, &stop)?;
+    } else {
+        align(&mut data.lines, &heard)?;
+    }
+    data.synced = true;
+    if data.source != "Tersimpan" {
+        data.source = "Whisper".into()
+    }
+    Ok(data)
+}
+// Whisper token boundaries can split one Unicode character into two JSON strings.
+fn whisper_json(raw: &[u8]) -> Result<serde_json::Value> {
+    serde_json::from_str(&String::from_utf8_lossy(raw)).map_err(err)
+}
+
+pub(super) fn video_lyrics(id: &str, duration: f64, stop: &AtomicBool) -> Option<LyricsResult> {
+    static FETCH: Mutex<()> = Mutex::new(());
+    let _guard = FETCH.lock().ok()?;
+    check(stop).ok()?;
+    if id.len() != 11
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let dir = default_db_path().with_file_name("caption-cache");
+    fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(format!("{id}.ja.json3"));
+    let _ = fs::remove_file(&file);
+    let mut cmd = Command::new(ytdlp::find_yt_dlp_path());
+    cmd.current_dir(&dir)
+        .args([
+            "--ignore-config",
+            "--no-playlist",
+            "--skip-download",
+            "--no-progress",
+            "--no-part",
+            "--socket-timeout",
+            "6",
+            "--retries",
+            "1",
+            "--write-subs",
+            "--sub-langs",
+            "ja",
+            "--sub-format",
+            "json3",
+            "-o",
+            "%(id)s.%(ext)s",
+        ])
+        .arg(format!("https://www.youtube.com/watch?v={id}"));
+    trim_working_set();
+    let status = run(cmd, stop);
+    let raw = if status.is_ok() && file.metadata().ok().is_some_and(|m| m.len() < 2_000_000) {
+        fs::read(&file).ok()
+    } else {
+        None
+    };
+    let _ = fs::remove_file(file);
+    lyrics::video_cues(&raw?, duration)
+}
+
+mod live;
+fn norm(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+}
+
+// Find ordered lyric anchors. Skip speech and unmatched lines instead of forcing a timestamp.
+fn align(lines: &mut [LyricLine], heard: &[(char, f64)]) -> Result<()> {
+    use std::collections::HashMap;
+    let mut index: HashMap<[char; 3], Vec<usize>> = HashMap::new();
+    for (i, w) in heard.windows(3).enumerate() {
+        index.entry([w[0].0, w[1].0, w[2].0]).or_default().push(i)
+    }
+    let mut cursor = 0;
+    let mut anchors = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        let chars: Vec<_> = norm(&l.text).take(180).collect();
+        if chars.len() < 4 {
+            continue;
+        }
+        let mut votes = HashMap::new();
+        for (j, w) in chars.windows(3).enumerate() {
+            if let Some(matches) = index.get(&[w[0], w[1], w[2]]) {
+                for &k in matches.iter().filter(|&&k| k >= cursor).take(100) {
+                    let base = k.saturating_sub(j).max(cursor);
+                    *votes.entry(base).or_insert(0usize) += 1;
+                }
+            }
+        }
+        let Some((&pos, &score)) = votes
+            .iter()
+            .max_by_key(|(k, v)| (**v, std::cmp::Reverse(**k)))
+        else {
+            continue;
+        };
+        let sec = heard[pos].1;
+        if score >= 2
+            && score * 100 >= (chars.len() - 2) * 45
+            && anchors.last().is_none_or(|&(_, s)| sec > s + 0.4)
+        {
+            anchors.push((i, sec));
+            cursor = pos + chars.len() * 2 / 3;
+        }
+    }
+    let count = lines.iter().filter(|l| !l.text.trim().is_empty()).count();
+    if anchors.len() < 2 || anchors.len() * 4 < count {
+        return Err("No reliable match".into());
+    }
+    for line in lines.iter_mut() {
+        line.end_sec = None;
+        line.time_sec = None
+    }
+    for &(i, sec) in &anchors {
+        lines[i].time_sec = Some(sec)
+    }
+    for pair in anchors.windows(2) {
+        let (a, x) = pair[0];
+        let (b, y) = pair[1];
+        if b - a <= 3 && y - x <= 12.0 {
+            for i in a + 1..b {
+                lines[i].time_sec = Some(x + (y - x) * (i - a) as f64 / (b - a) as f64)
+            }
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "Requires MVT_TEST_WAV, FFmpeg and model download in isolated APPDATA"]
+    fn local_model() {
+        let rt = tokio_rt();
+        rt.block_on(setup(&Client::new(), &AtomicBool::new(false)))
+            .unwrap();
+        let data = LyricsResult {
+            source: "test".into(),
+            synced: false,
+            lines: [
+                "I see the moon above the trees",
+                "I hear the waves beyond the sea",
+                "The morning light will set me free",
+            ]
+            .into_iter()
+            .map(|s| LyricLine {
+                display: None,
+                text: s.into(),
+                time_sec: None,
+                end_sec: None,
+            })
+            .collect(),
+        };
+        let output = analyze(
+            std::env::var("MVT_TEST_WAV").unwrap().into(),
+            9.,
+            data,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        println!(
+            "Peak combined RSS {} bytes, {:?}",
+            TEST_PEAK.load(Ordering::Relaxed),
+            output.lines
+        );
+        assert!(output.synced && output.lines[0].time_sec.is_some_and(|s| s > 0.4));
+    }
+    #[test]
+    fn split_unicode_token_does_not_abort_song() {
+        let doc = whisper_json(b"{\"tokens\":[\"a\xe3\",\"b\"],\"from\":260}").unwrap();
+        assert_eq!(doc["from"], 260);
+        assert_eq!(doc["tokens"][1], "b");
+        assert!(whisper_json(b"{").is_err());
+    }
+    #[test]
+    fn cancel_before_launch() {
+        let stop = AtomicBool::new(true);
+        assert_eq!(run(Command::new("unused"), &stop).unwrap_err(), "Cancelled");
+    }
+    #[test]
+    fn intro_and_pause() {
+        let mut lines: Vec<_> = ["moon above", "my heart", "morning light", "moon above"]
+            .iter()
+            .map(|s| LyricLine {
+                display: None,
+                text: s.to_string(),
+                time_sec: None,
+                end_sec: None,
+            })
+            .collect();
+        let input = [
+            ("welcome and hello", 0.),
+            ("moon above", 42.),
+            ("morning light", 51.),
+            ("moon above", 77.),
+        ];
+        let heard: Vec<_> = input
+            .iter()
+            .flat_map(|(s, t)| norm(s).map(move |c| (c, *t)))
+            .collect();
+        align(&mut lines, &heard).unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| l.time_sec.unwrap())
+                .collect::<Vec<_>>(),
+            vec![42., 46.5, 51., 77.]
+        );
+        assert!(align(&mut lines, &[]).is_err());
+    }
+}

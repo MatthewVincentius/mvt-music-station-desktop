@@ -16,7 +16,7 @@ use std::time::Duration;
 use zip::ZipArchive;
 
 const APP_NAME: &str = "MVT Music Station";
-const APP_VERSION: &str = "4.0.7";
+const APP_VERSION: &str = "4.1.0";
 const APP_DIR_NAME: &str = "MVTMusicStation";
 const APP_EXE_NAME: &str = "mvt-music-station.exe";
 const UNINSTALL_REG_KEY: &str =
@@ -468,6 +468,10 @@ impl Render for InstallerApp {
 }
 
 fn fast_default_install_root() -> PathBuf {
+    let drive = Path::new("D:\\");
+    if drive.is_dir() {
+        return drive.join(APP_DIR_NAME);
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local).join(APP_DIR_NAME);
     }
@@ -615,11 +619,39 @@ fn run_install(tx: &Sender<SetupMsg>, root: &Path) -> Result<(), String> {
         status: "Membuat shortcut Desktop & Start Menu...".to_string(),
     });
     let icon_path = version_dir.join("assets").join("icon.ico");
+    #[cfg(windows)]
+    update_startup(root, Some(&app_exe));
     create_shortcuts(&app_exe, &version_dir, &icon_path);
     register_uninstaller(&uninstaller_exe, &icon_path, root);
 
     let _ = tx.send(SetupMsg::Done { app_exe });
     Ok(())
+}
+
+// Each update installs into a new app-<version> directory.
+#[cfg(windows)]
+fn update_startup(root: &Path, target: Option<&Path>) {
+    use winreg::{enums::*, RegKey};
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+    ) else {
+        return;
+    };
+    let Ok(command) = key.get_value::<String, _>(APP_NAME) else {
+        return;
+    };
+    let old = Path::new(command.trim_matches('"'));
+    if old.file_name() != Some(APP_EXE_NAME.as_ref())
+        || old.parent().and_then(Path::parent) != Some(root)
+    {
+        return;
+    }
+    if let Some(exe) = target {
+        let _ = key.set_value(APP_NAME, &format!("\"{}\"", exe.display()));
+    } else {
+        let _ = key.delete_value(APP_NAME);
+    }
 }
 
 fn create_shortcuts(target_exe: &Path, work_dir: &Path, icon_path: &Path) {
@@ -743,6 +775,8 @@ fn run_uninstall() {
         .args(["delete", UNINSTALL_REG_KEY, "/f"])
         .status();
 
+    #[cfg(windows)]
+    update_startup(&root, None);
     let esc_name = APP_NAME.replace('\'', "''");
     let script = format!(
         "$desktop = [Environment]::GetFolderPath('Desktop'); \
@@ -820,7 +854,7 @@ fn main() {
         return;
     }
 
-    log_setup("=== Starting MVT Music Station Setup v4.0.7 ===");
+    log_setup("=== Starting MVT Music Station Setup v4.1.0 ===");
 
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)

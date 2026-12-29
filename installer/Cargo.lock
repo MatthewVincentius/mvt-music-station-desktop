@@ -2696,10 +2696,11 @@ dependencies = [
 
 [[package]]
 name = "mvt-setup"
-version = "4.0.7"
+version = "4.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "winreg",
  "zip",
 ]
 

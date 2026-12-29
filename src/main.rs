@@ -8,6 +8,8 @@ pub mod images;
 pub mod logger;
 pub mod theme;
 pub mod tray;
+#[cfg(windows)]
+mod startup;
 pub mod ytdlp;
 
 pub use backend::models;
@@ -19,6 +21,10 @@ use gpui_platform::application;
 
 fn main() {
     logger::install_panic_hook();
+    #[cfg(windows)]
+    let Some(_instance) = tray::claim_instance() else {
+        return;
+    };
     logger::log_info("APP", "MVT Music Station started");
     application()
         .with_assets(AppAssets)

@@ -1,3 +1,9 @@
+pub(crate) static UI_VISIBLE: AtomicBool = AtomicBool::new(true);
+mod align;
+mod guide;
+mod lyric_edits;
+mod scroll;
+mod offline;
 use crate::audio::AudioEngine;
 use crate::backend::{db, lyrics, spotify, youtube, ytmusic};
 use crate::images::ThumbLoader;
@@ -59,7 +65,7 @@ fn find_asset_path(name: &str) -> PathBuf {
     PathBuf::from(format!("assets/{}", name))
 }
 
-fn default_db_path() -> PathBuf {
+pub(crate) fn default_db_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     if let Ok(appdata) = std::env::var("APPDATA") {
         let p = PathBuf::from(appdata).join("com.mvt.music.station");
@@ -246,6 +252,7 @@ enum ActiveView {
     Search,
     Likes,
     History,
+    Offline,
     Playlist(i64),
     YtmBrowse,
     NowPlaying,
@@ -269,25 +276,22 @@ enum RepeatMode {
 }
 
 enum AppEvent {
-    HomeLoaded(HomeData, bool, bool),
+    HomeLoaded(u64, HomeData, bool, bool, bool),
     SearchDone(Vec<Track>, Vec<Track>),
     YtmListLoaded(String, String, Vec<Track>),
     AudioReady { track: Track, path: PathBuf },
     AudioFailed(String),
+    CheckSession(PathBuf),
     UrlResolved(Vec<Track>),
     AutoplayLoaded(Vec<Track>),
-    LyricsLoaded {
-        track_key: String,
-        lyrics: Option<lyrics::LyricsResult>,
-    },
+    GuideDone(Arc<AtomicBool>, Result<Option<lyrics::LyricsResult>,String>, Vec<String>),
+    Downloaded(Track,Result<(),String>),
+
     CookiesPicked(String),
     SpCookiesPicked(String),
     YtmLoginDone(Result<String, String>),
     SpLoginDone(Result<String, String>),
-    SilentCookieRefreshed {
-        is_spotify: bool,
-        path: String,
-    },
+    SpotifySessionRestored(String),
     ThumbReady,
     Toast(String, bool),
     TrayTogglePlay,
@@ -375,6 +379,7 @@ pub struct MvtApp {
     side_queue_scroll: ScrollHandle,
     main_scroll: ScrollHandle,
     main_scroll_current_y: f32,
+    scroll_speed: u16,
     main_scroll_target_y: f32,
     main_scroll_velocity: f32,
     main_scroll_last_tick: std::time::Instant,
@@ -393,6 +398,15 @@ pub struct MvtApp {
     lyrics_key: String,
     lyrics_loading: bool,
     lyrics_data: Option<lyrics::LyricsResult>,
+    home_task: Option<tokio::task::JoinHandle<()>>,
+    ytm_rejected: bool,
+    spotify_recovery_attempted: bool,
+    home_generation: u64,
+    guide: guide::Guide,
+    offline: Vec<Track>,
+    delete_download: Option<String>,
+    offline_queue: bool,
+    saving: bool,
     show_lyrics: bool,
     editing_lyrics: bool,
     lyrics_draft: String,
@@ -420,6 +434,8 @@ pub struct MvtApp {
     lang: String,
     audio_output_device: String,
     audio_output_devices: Vec<String>,
+    #[cfg(windows)]
+    windows_startup: bool,
     ytm_history_sync: bool,
     ytm_reported_track: String,
     home_expanded_shelves: HashSet<usize>,
@@ -435,8 +451,17 @@ impl MvtApp {
         let yt_api_key = db::get_setting(&conn, "YOUTUBE_API_KEY");
         let sp_id = db::get_setting(&conn, "SPOTIFY_CLIENT_ID");
         let sp_secret = db::get_setting(&conn, "SPOTIFY_CLIENT_SECRET");
-        let custom_cookies = db::get_setting(&conn, "YOUTUBE_COOKIES_PATH");
-        let sp_cookies_path = db::get_setting(&conn, "SPOTIFY_COOKIES_PATH");
+        // Reuse the existing login export before launching a headless browser.
+        use crate::backend::login_popup::LoginTarget;
+        let saved_path = |key: &str, target: LoginTarget| {
+            let saved = db::get_setting(&conn, key);
+            let default = target.default_cookie_path();
+            if saved.is_empty() && target.has_persistent_profile() && default.is_file() {
+                default.to_string_lossy().into_owned()
+            } else { saved }
+        };
+        let custom_cookies = db::get_setting(&conn,"YOUTUBE_COOKIES_PATH");
+        let sp_cookies_path = saved_path("SPOTIFY_COOKIES_PATH", LoginTarget::Spotify);
         let saved_theme = db::get_setting(&conn, "THEME_ID");
         let theme_id = if saved_theme.trim().is_empty() {
             "grad_neon_mvt".to_string()
@@ -496,6 +521,7 @@ impl MvtApp {
         let restored_unloaded = last_queue_index.is_some();
         let audio_output_device = db::get_setting(&conn, "AUDIO_OUTPUT_DEVICE").trim().to_string();
         let audio_output_devices = crate::audio::list_output_devices();
+        let scroll_speed = scroll::parse_speed(&db::get_setting(&conn, "SCROLL_SPEED"));
         let ytm_hist_raw = db::get_setting(&conn, "YTM_HISTORY_SYNC");
         let ytm_history_sync = if ytm_hist_raw.trim().is_empty() {
             true
@@ -509,6 +535,7 @@ impl MvtApp {
         }
 
         let (tx, rx) = mpsc::channel();
+        let offline=offline::load(&conn);
         let mut app = Self {
             db: Arc::new(Mutex::new(conn)),
             http: Client::builder().build().expect("Gagal membuat HTTP client"),
@@ -580,6 +607,7 @@ impl MvtApp {
             side_queue_scroll: ScrollHandle::new(),
             main_scroll: ScrollHandle::new(),
             main_scroll_current_y: 0.0,
+            scroll_speed,
             main_scroll_target_y: 0.0,
             main_scroll_velocity: 0.0,
             main_scroll_last_tick: std::time::Instant::now(),
@@ -598,7 +626,16 @@ impl MvtApp {
             lyrics_key: String::new(),
             lyrics_loading: false,
             lyrics_data: None,
-            show_lyrics: true,
+            show_lyrics: false,
+            home_task: None,
+            ytm_rejected: false,
+            spotify_recovery_attempted: false,
+            home_generation: 0,
+            guide: guide::Guide::default(),
+            offline,
+            delete_download: None,
+            offline_queue: false,
+            saving:false,
             editing_lyrics: false,
             lyrics_draft: String::new(),
             lyrics_cursor: 0,
@@ -623,6 +660,8 @@ impl MvtApp {
             lang,
             audio_output_device,
             audio_output_devices,
+            #[cfg(windows)]
+            windows_startup: false,
             ytm_history_sync,
             ytm_reported_track: String::new(),
             home_expanded_shelves: HashSet::new(),
@@ -632,7 +671,7 @@ impl MvtApp {
         };
 
         app.spawn_load_home();
-        app.spawn_silent_cookie_refresh();
+
         app.start_event_pump(cx);
         let tx_toggle = app.tx.clone();
         let tx_next = app.tx.clone();
@@ -709,6 +748,7 @@ impl MvtApp {
             }
             self.main_scroll_active = false;
             self.main_scroll_velocity = 0.0;
+            self.delete_download=None;
             self.active_view = target;
         }
     }
@@ -769,6 +809,13 @@ impl MvtApp {
                         let live_active = crate::tray::is_main_window_active();
                         let prev_active = app.window_active.swap(live_active, Ordering::Relaxed);
                         next_win_active = live_active;
+                        let was_visible = UI_VISIBLE.swap(live_active, Ordering::Relaxed);
+                        if !live_active {
+                            if let Some(task) = app.home_task.take() { task.abort(); }
+                        } else if !was_visible && app.home_loading && app.home_task.is_none() {
+                            app.spawn_load_home();
+                        }
+                        if app.guide_tick(live_active) && live_active { cx.notify(); }
 
                         app.blink_tick = app.blink_tick.wrapping_add(1);
                         let search_blink = live_active
@@ -780,7 +827,7 @@ impl MvtApp {
                             trim_working_set();
                             cx.notify();
                         }
-                        if prev_active && !live_active {
+                        if was_visible && !live_active {
                             trim_working_set();
                         }
                         next_splash_active = !app.splash_done;
@@ -789,7 +836,7 @@ impl MvtApp {
                             cx.notify();
                             return;
                         }
-                        if app.lite_mode {
+                        if app.lite_mode && !app.main_scroll_active {
                             app.lite_tick = app.lite_tick.wrapping_add(1);
                             if app.lite_tick % 5 == 0 {
                                 let polled = app.poll_events_and_audio();
@@ -802,7 +849,7 @@ impl MvtApp {
                             return;
                         }
                         let mut scroll_dirty = false;
-                        if app.main_scroll_active {
+                        if live_active && app.main_scroll_active {
                             let now = std::time::Instant::now();
                             let dt = now
                                 .duration_since(app.main_scroll_last_tick)
@@ -810,17 +857,12 @@ impl MvtApp {
                                 .clamp(0.001, 0.045);
                             app.main_scroll_last_tick = now;
 
-                            // Semi-implicit critically damped spring: halus tanpa sentakan awal di setiap notch scroll wheel.
-                            let omega = 9.5_f32;
-                            let x = app.main_scroll_current_y - app.main_scroll_target_y;
-                            let v = app.main_scroll_velocity;
-                            let f = 1.0 + omega * dt;
-                            let oo = omega * omega;
-                            let det_inv = 1.0 / (f + dt * dt * oo);
-                            let mut next_y =
-                                app.main_scroll_target_y + (f * x + dt * v) * det_inv;
-                            let mut next_v = (v - dt * oo * x) * det_inv;
-
+                            let (mut next_y, mut next_v) = scroll::step(
+                                app.main_scroll_current_y,
+                                app.main_scroll_target_y,
+                                app.main_scroll_velocity,
+                                dt,
+                            );
                             let diff = app.main_scroll_target_y - next_y;
                             if diff.abs() < 0.25 && next_v.abs() < 4.0 {
                                 next_y = app.main_scroll_target_y;
@@ -872,10 +914,17 @@ impl MvtApp {
         while let Ok(ev) = self.rx.try_recv() {
             dirty = true;
             match ev {
-                AppEvent::HomeLoaded(data, ytm_ok, sp_ok) => {
+                AppEvent::HomeLoaded(generation, data, ytm_ok, sp_ok, rejected) => {
+                    if generation != self.home_generation { continue; }
+                    if rejected || ytm_ok { self.ytm_rejected = rejected; self.ytm_synced=ytm_ok; }
+                    if ytm_ok { self.cookies_found=true; self.cookies_has_sapisid=true; }
+                    if !self.spotify_recovery_attempted && self.sp_cookies_path.is_empty() && !sp_ok {
+                        self.spotify_recovery_attempted = true;
+                        self.recover_spotify();
+                    }
                     self.home_expanded_shelves.clear();
                     self.home_loading = false;
-                    self.ytm_synced = ytm_ok;
+                    if self.cookies_path.is_empty(){self.ytm_synced=false;}
                     self.sp_synced = sp_ok;
                     // Prefetch hanya ke disk (bukan RAM/GPU texture) untuk item di dalam "Show more"
                     // agar hemat memori saat collapsed tapi tetap instan saat "Show more" diklik.
@@ -886,7 +935,10 @@ impl MvtApp {
                         .filter(|u| !u.is_empty())
                         .collect();
                     if !hidden_urls.is_empty() {
-                        self.thumbs.prefetch_to_disk(hidden_urls);
+                        if UI_VISIBLE.load(Ordering::Relaxed){self.thumbs.prefetch_to_disk(hidden_urls);}
+                    }
+                    if rejected {
+                        self.set_toast(self.tr("Sesi YouTube Music belum aktif.", "YouTube Music session is not active."),true);
                     }
                     self.home_data = Some(data);
                     trim_working_set();
@@ -931,6 +983,8 @@ impl MvtApp {
                     self.is_loading_audio = false;
                     let vol = if self.is_muted { 0.0 } else { self.volume };
                     let vid = track.youtube_id.clone().unwrap_or_default();
+                    if !self.current_track().is_some_and(|tr| tr.track_key == track.track_key) { continue; }
+                    self.guide.audio = Some((track.clone(), path.clone()));
                     self.audio.play_file(path, vid, vol);
                     self.is_playing = true;
                     self.current_sec = 0.0;
@@ -948,15 +1002,23 @@ impl MvtApp {
                         );
                         self.history = db::list_history(&conn, 50).unwrap_or_default();
                     }
-                    if let Some(idx) = self.queue_index {
-                        if let Some(next_t) = self.queue.get(idx + 1) {
-                            if let Some(vid) = next_t.youtube_id.clone() {
-                                let cp = self.cookies_path_opt();
-                                std::thread::spawn(move || {
+                    if UI_VISIBLE.load(Ordering::Relaxed) && !self.offline.iter().any(|x| x.track_key == track.track_key) {
+                        let next = self.queue_index.and_then(|idx| self.queue.get(idx + 1));
+                        if let Some(vid) = next.filter(|tr| !self.offline.iter().any(|x| x.track_key == tr.track_key))
+                            .and_then(|tr| tr.youtube_id.clone()) {
+                            let cp = self.cookies_path_opt();
+                            std::thread::spawn(move || {
+                                if UI_VISIBLE.load(Ordering::Relaxed) {
                                     let _ = ytdlp::download_audio(&vid, cp.as_ref());
-                                });
-                            }
+                                }
+                            });
                         }
+                    }
+                }
+                AppEvent::CheckSession(path) => {
+                    if !self.home_loading && !self.logging_in_ytm && !self.ytm_rejected
+                        && path==PathBuf::from(&self.cookies_path) && UI_VISIBLE.load(Ordering::Relaxed){
+                        self.spawn_load_home();
                     }
                 }
                 AppEvent::AudioFailed(msg) => {
@@ -1058,12 +1120,9 @@ impl MvtApp {
                         self.is_playing = false;
                     }
                 }
-                AppEvent::LyricsLoaded { track_key, lyrics } => {
-                    if self.lyrics_key == track_key {
-                        self.lyrics_loading = false;
-                        self.lyrics_data = lyrics;
-                    }
-                }
+                AppEvent::Downloaded(track,res)=>self.downloaded(track,res),
+                AppEvent::GuideDone(token,result,latin)=>self.receive_lyrics(token,result,latin),
+
                 AppEvent::CookiesPicked(path) => {
                     self.picking_cookies = false;
                     if !path.is_empty() {
@@ -1090,13 +1149,9 @@ impl MvtApp {
                             if let Ok(conn) = self.db.lock() {
                                 let _ = db::set_setting(&conn, "YOUTUBE_COOKIES_PATH", &resolved);
                             }
-                            self.set_toast(
-                                self.tr(
-                                    "Login YouTube Music berhasil! Cookies disimpan otomatis.",
-                                    "YouTube Music login succeeded! Cookies saved automatically.",
-                                ),
-                                false,
-                            );
+                            self.ytm_rejected = false;
+                            self.ytm_synced = false;
+                            self.set_toast(self.tr("Memeriksa sesi YouTube Music...", "Checking YouTube Music session..."),false);
                             self.spawn_load_home();
                         }
                         Err(e) => {
@@ -1127,25 +1182,14 @@ impl MvtApp {
                         }
                     }
                 }
-                AppEvent::SilentCookieRefreshed { is_spotify, path } => {
-                    if is_spotify {
-                        self.settings_sp_cookies_draft = path.clone();
+                AppEvent::SpotifySessionRestored(path) => {
+                    if self.sp_cookies_path.is_empty() {
                         self.sp_cookies_path = path.clone();
+                        self.settings_sp_cookies_draft = path.clone();
                         if let Ok(conn) = self.db.lock() {
                             let _ = db::set_setting(&conn, "SPOTIFY_COOKIES_PATH", &path);
                         }
-                    } else {
-                        let (found, has_sap, resolved) = Self::inspect_cookies(&path);
-                        self.cookies_found = found;
-                        self.cookies_has_sapisid = has_sap;
-                        self.cookies_path = resolved.clone();
-                        self.settings_cookies_draft = resolved.clone();
-                        if let Ok(conn) = self.db.lock() {
-                            let _ = db::set_setting(&conn, "YOUTUBE_COOKIES_PATH", &resolved);
-                        }
-                        if found && has_sap {
-                            self.spawn_load_home();
-                        }
+                        self.spawn_load_home();
                     }
                 }
                 AppEvent::ThumbReady => {}
@@ -1177,6 +1221,9 @@ impl MvtApp {
             self.is_playing = snap.is_playing;
             dirty = true;
         }
+        if self.show_lyrics && self.window_active.load(Ordering::Relaxed) && !self.dragging_seek && snap.is_playing {
+            self.current_sec = snap.position_sec;
+        }
         let sec_int = snap.position_sec.floor() as i64;
         if !self.dragging_seek
             && (self.is_playing || snap.pending_start)
@@ -1184,7 +1231,7 @@ impl MvtApp {
         {
             self.last_sec_int = sec_int;
             self.current_sec = snap.position_sec;
-            if self.ytm_history_sync
+            if self.ytm_history_sync && UI_VISIBLE.load(Ordering::Relaxed)
                 && self.cookies_found
                 && self.cookies_has_sapisid
                 && self.is_playing
@@ -1202,9 +1249,13 @@ impl MvtApp {
                         let cp = PathBuf::from(&self.cookies_path);
                         let played = snap.position_sec;
                         let dur = self.current_dur;
+                        let tx=self.tx.clone();
                         tokio_rt().spawn(async move {
-                            let _ = ytmusic::report_playback_history(&http, &cp, &vid, played, dur)
-                                .await;
+                            if let Err(err)=ytmusic::report_playback_history(&http, &cp, &vid, played, dur).await {
+                                if err==ytmusic::SESSION_REJECTED || err.contains("SAPISID") {
+                                    let _=tx.send(AppEvent::CheckSession(cp));
+                                }
+                            }
                         });
                     }
                 }
@@ -1367,6 +1418,11 @@ impl MvtApp {
     }
 
     fn open_settings(&mut self) {
+        #[cfg(windows)]
+        match crate::startup::enabled() {
+            Ok(enabled) => self.windows_startup = enabled,
+            Err(err) => self.set_toast(format!("Windows Startup: {err}"), true),
+        }
         self.settings_cookies_draft = self.cookies_path.clone();
         self.settings_sp_cookies_draft = self.sp_cookies_path.clone();
         self.settings_yt_key_draft.clear();
@@ -1414,6 +1470,7 @@ impl MvtApp {
             return;
         }
         self.logging_in_ytm = true;
+        self.ytm_synced = false;
         self.set_toast(
             self.tr(
                 "Membuka jendela login YouTube Music... Jendela akan tertutup otomatis setelah login.",
@@ -1423,9 +1480,7 @@ impl MvtApp {
         );
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = crate::backend::login_popup::run_login_popup(
-                crate::backend::login_popup::LoginTarget::YouTubeMusic,
-            )
+            let res = crate::backend::login_popup::login_youtube()
             .map(|p| p.to_string_lossy().to_string());
             let _ = tx.send(AppEvent::YtmLoginDone(res));
         });
@@ -1453,24 +1508,13 @@ impl MvtApp {
         });
     }
 
-    fn spawn_silent_cookie_refresh(&self) {
+    fn recover_spotify(&self) {
         use crate::backend::login_popup::{refresh_cookies_headless, LoginTarget};
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if LoginTarget::YouTubeMusic.has_persistent_profile() {
-                if let Ok(p) = refresh_cookies_headless(LoginTarget::YouTubeMusic) {
-                    let _ = tx.send(AppEvent::SilentCookieRefreshed {
-                        is_spotify: false,
-                        path: p.to_string_lossy().to_string(),
-                    });
-                }
-            }
-            if LoginTarget::Spotify.has_persistent_profile() {
-                if let Ok(p) = refresh_cookies_headless(LoginTarget::Spotify) {
-                    let _ = tx.send(AppEvent::SilentCookieRefreshed {
-                        is_spotify: true,
-                        path: p.to_string_lossy().to_string(),
-                    });
+            if UI_VISIBLE.load(Ordering::Relaxed) && LoginTarget::Spotify.has_persistent_profile() {
+                if let Ok(path) = refresh_cookies_headless(LoginTarget::Spotify) {
+                    let _ = tx.send(AppEvent::SpotifySessionRestored(path.to_string_lossy().into_owned()));
                 }
             }
         });
@@ -1497,6 +1541,12 @@ impl MvtApp {
     }
 
     fn remove_yt_cookies(&mut self) {
+        self.home_generation=self.home_generation.wrapping_add(1);
+        if let Some(task)=self.home_task.take(){task.abort();}
+        self.home_loading=false;
+        self.ytm_synced=false;
+        self.ytm_rejected=false;
+        self.home_data=None;
         self.settings_cookies_draft.clear();
         self.cookies_path.clear();
         self.cookies_found = false;
@@ -1543,6 +1593,7 @@ impl MvtApp {
         self.cookies_found = found;
         self.cookies_has_sapisid = has_sapi;
         self.cookies_path = resolved;
+        self.ytm_synced = false;
         self.settings_yt_key_draft.clear();
         self.settings_sp_secret_draft.clear();
         self.active_view = ActiveView::Home;
@@ -1585,6 +1636,9 @@ impl MvtApp {
     }
 
     fn spawn_load_home(&mut self) {
+        self.home_generation = self.home_generation.wrapping_add(1);
+        let generation = self.home_generation;
+        let english = self.lang == "en";
         self.home_loading = true;
         let tx = self.tx.clone();
         let http = self.http.clone();
@@ -1594,23 +1648,44 @@ impl MvtApp {
         let playlists = self.playlists.clone();
         let recent = self.history.iter().take(15).cloned().collect();
 
-        tokio_rt().spawn(async move {
+        if let Some(task) = self.home_task.take() { task.abort(); }
+        if !UI_VISIBLE.load(Ordering::Relaxed) { return; }
+        self.home_task = Some(tokio_rt().spawn(async move {
             let mut shelves = Vec::new();
             let mut ytm_synced = false;
             let mut sp_synced = false;
             let mut sync_errors: Vec<String> = Vec::new();
+            let mut rejected = false;
 
-            let has_ytm = !cpath_str.is_empty() && PathBuf::from(&cpath_str).exists();
+            use crate::backend::login_popup::{can_renew,renew_youtube};
+            let cp=PathBuf::from(&cpath_str);
+            let has_ytm = !cpath_str.is_empty() && (cp.is_file() || can_renew(&cp));
             let has_sp = !sp_cpath_str.is_empty() && PathBuf::from(&sp_cpath_str).exists();
 
             if has_ytm {
-                let cp = PathBuf::from(&cpath_str);
-                match ytmusic::fetch_home_shelves(&http, &cp).await {
+                let mut home=if cp.is_file(){ytmusic::fetch_home_shelves(&http,&cp).await}
+                    else{Err(ytmusic::SESSION_REJECTED.into())};
+                if home.as_ref().err().is_some_and(|e|e==ytmusic::SESSION_REJECTED)
+                    && can_renew(&cp) && UI_VISIBLE.load(Ordering::Relaxed){
+                    let path=cp.clone();
+                    if let Ok(Ok(candidate))=tokio::task::spawn_blocking(move||renew_youtube(&path)).await{
+                        if UI_VISIBLE.load(Ordering::Relaxed){
+                            let checked=ytmusic::fetch_home_shelves(&http,&candidate).await;
+                            home=crate::backend::login_popup::accept_renewal(candidate,&cp,checked);
+                        }
+                    }
+                }
+                match home {
                     Ok(s) => {
                         shelves.extend(s);
                         ytm_synced = true;
                     }
-                    Err(e) => sync_errors.push(e),
+                    Err(e) => {
+                        rejected = e == ytmusic::SESSION_REJECTED;
+                        sync_errors.push(if rejected && english {
+                            "Open Settings and sign in to YouTube Music again.".to_string()
+                        } else { e });
+                    }
                 }
             }
 
@@ -1657,8 +1732,8 @@ impl MvtApp {
                 recent,
                 sync_message,
             };
-            let _ = tx.send(AppEvent::HomeLoaded(data, ytm_synced, sp_synced));
-        });
+            let _ = tx.send(AppEvent::HomeLoaded(generation, data, ytm_synced, sp_synced, rejected));
+        }));
     }
 
     fn spawn_search_or_url(&mut self) {
@@ -1756,6 +1831,7 @@ impl MvtApp {
             .iter()
             .position(|t| t.track_key == track.track_key)
             .unwrap_or(0);
+        self.offline_queue = self.active_view == ActiveView::Offline;
         self.queue = if context.is_empty() {
             vec![track.clone()]
         } else {
@@ -1914,9 +1990,15 @@ impl MvtApp {
 
     fn custom_lyrics_result(text: &str) -> lyrics::LyricsResult {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let timed = lyrics::parse_synced_lrc(&normalized, false);
+        if !timed.is_empty() && timed.len() == normalized.lines().filter(|l| !l.trim().is_empty()).count() {
+            return lyrics::LyricsResult { source: "Tersimpan".into(), synced: true, lines: timed };
+        }
         let lines = normalized
             .lines()
             .map(|l| lyrics::LyricLine {
+                display: None,
+                end_sec: None,
                 time_sec: None,
                 text: l.to_string(),
             })
@@ -1929,6 +2011,8 @@ impl MvtApp {
     }
 
     fn fetch_lyrics_for(&mut self, track: &Track) {
+        self.guide.cancel();
+        self.guide.ai = false;
         let key = track.track_key.clone();
         self.lyrics_key = key.clone();
         self.editing_lyrics = false;
@@ -1944,8 +2028,25 @@ impl MvtApp {
             .and_then(|conn| db::get_custom_lyric(&conn, &key));
         if let Some(text) = saved {
             if !text.trim().is_empty() {
+                let custom=Self::custom_lyrics_result(&text);
                 self.lyrics_loading = false;
-                self.lyrics_data = Some(Self::custom_lyrics_result(&text));
+                self.guide.latin=lyrics::latin(&custom.lines);
+                self.lyrics_data=Some(custom.clone());
+                if !custom.synced {
+                    // Old saves contain only text. Restore timing only after matching this song.
+                    let tr=track.clone();
+                    let http=self.http.clone();
+                    let duration=self.current_dur;
+                    let tx=self.tx.clone();
+                    self.guide.stop=Arc::default();
+                    let stop=self.guide.stop.clone();
+                    self.guide.task=Some(tokio_rt().spawn(async move{
+                        if let Some(data)=lyric_edits::recover(&http,&tr,duration,custom).await{
+                            let latin=lyrics::latin(&data.lines);
+                            let _=tx.send(AppEvent::GuideDone(stop,Ok(Some(data)),latin));
+                        }
+                    }));
+                }
                 return;
             }
         }
@@ -1954,24 +2055,40 @@ impl MvtApp {
     }
 
     fn fetch_lyrics_from_web(&mut self, track: &Track) {
-        let key = track.track_key.clone();
-        self.lyrics_key = key.clone();
+        self.lyrics_key = track.track_key.clone();
         self.lyrics_loading = true;
         self.lyrics_data = None;
         let tx = self.tx.clone();
         let http = self.http.clone();
         let title = track.title.clone();
         let artist = track.artist.clone();
-        tokio_rt().spawn(async move {
-            let res = lyrics::fetch_romaji_lyrics(&http, &title, &artist).await;
-            let _ = tx.send(AppEvent::LyricsLoaded {
-                track_key: key,
-                lyrics: res,
-            });
-        });
+        self.guide.cancel();
+        self.guide.stop=Arc::default();
+        self.guide.ai=false;
+        let stop=self.guide.stop.clone();
+        let duration=self.current_dur;
+        let first_take=title.to_ascii_lowercase().contains("first take") || artist.to_ascii_lowercase().contains("first take");
+        let video=self.guide.audio.as_ref().and_then(|(tr,_)|tr.youtube_id.clone()).or_else(||track.youtube_id.clone()).filter(|_|first_take);
+        self.guide.task=Some(tokio_rt().spawn(async move {
+            let mut result = None;
+            if let Some(id) = video {
+                let cancel=stop.clone();
+                result=tokio::task::spawn_blocking(move||align::video_lyrics(&id,duration,&cancel)).await.ok().flatten();
+            }
+            if stop.load(Ordering::Relaxed) {return}
+            if result.is_none(){
+                result=lyrics::fetch_lyrics(&http,&title,&artist,duration).await;
+            }
+            let latin=result.as_ref().map(|d|lyrics::latin(&d.lines)).unwrap_or_default();
+            let _=tx.send(AppEvent::GuideDone(stop,Ok(result),latin));
+        }));
+
     }
 
     fn save_lyrics_edit(&mut self, track_key: &str) {
+        self.guide.cancel();
+        self.guide.ai=false;
+        let cache_key=self.guide.key();
         let normalized = self
             .lyrics_draft
             .replace("\r\n", "\n")
@@ -1979,6 +2096,7 @@ impl MvtApp {
         let trimmed = normalized.trim().to_string();
         if trimmed.is_empty() {
             if let Ok(conn) = self.db.lock() {
+                let _=db::set_setting(&conn,&cache_key,"");
                 let _ = db::delete_custom_lyric(&conn, track_key);
             }
             self.editing_lyrics = false;
@@ -1994,18 +2112,31 @@ impl MvtApp {
             return;
         }
 
-        let save_err = self.db.lock().ok().and_then(|conn| {
-            db::save_custom_lyric(&conn, track_key, &trimmed)
-                .err()
-                .map(|e| e.to_string())
-        });
-        if let Some(e) = save_err {
+        let draft=Self::custom_lyrics_result(&trimmed);
+        let edited=self.lyrics_data.as_ref()
+            .and_then(|old|lyric_edits::apply(old,draft.clone(),self.guide.original,false))
+            .unwrap_or(draft);
+        let save_result=(||->Result<(),String>{
+            let conn=self.db.lock().map_err(|e|e.to_string())?;
+            let tx=conn.unchecked_transaction().map_err(|e|e.to_string())?;
+            db::save_custom_lyric(&tx,track_key,&trimmed).map_err(|e|e.to_string())?;
+            if !cache_key.is_empty(){
+                let json=serde_json::to_string(&edited).map_err(|e|e.to_string())?;
+                db::set_setting(&tx,&cache_key,&json).map_err(|e|e.to_string())?;
+            }
+            tx.commit().map_err(|e|e.to_string())
+        })();
+        if let Err(e)=save_result{
             self.set_toast(if self.lang == "en" { format!("Failed to save lyrics: {e}") } else { format!("Gagal menyimpan lirik: {e}") }, true);
             return;
         }
         self.lyrics_key = track_key.to_string();
         self.lyrics_loading = false;
-        self.lyrics_data = Some(Self::custom_lyrics_result(&trimmed));
+        self.guide.latin=lyrics::latin(&edited.lines);
+        self.guide.manual=None;
+        self.guide.active=None;
+        self.guide.sync_off=false;
+        self.lyrics_data=Some(edited);
         self.editing_lyrics = false;
         self.lyrics_draft.clear();
         self.lyrics_cursor = 0;
@@ -2021,6 +2152,10 @@ impl MvtApp {
     }
 
     fn reset_lyrics_to_auto(&mut self, track: &Track) {
+        self.guide.cancel();
+        if let Ok(conn) = self.db.lock() {
+            let _ = db::set_setting(&conn, &self.guide.key(), "");
+        }
         if let Ok(conn) = self.db.lock() {
             let _ = db::delete_custom_lyric(&conn, &track.track_key);
         }
@@ -2042,7 +2177,7 @@ impl MvtApp {
     fn start_play_track(&mut self, track: Track) {
         static LOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let my_gen = LOAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-        self.fetch_lyrics_for(&track);
+        self.reset_guide();
 
         // Hentikan lagu sebelumnya segera agar tidak terus terputar di bawah judul lagu baru
         self.audio.stop();
@@ -2058,9 +2193,23 @@ impl MvtApp {
         let http = self.http.clone();
         let yt_key = self.yt_api_key.clone();
         let cp = self.cookies_path_opt();
+        let session=PathBuf::from(&self.cookies_path);
+        let check_expiry=!self.home_loading && !self.logging_in_ytm && !self.ytm_rejected
+            && !self.cookies_path.is_empty() && UI_VISIBLE.load(Ordering::Relaxed);
 
         tokio_rt().spawn(async move {
             let mut tr = track;
+            let local=offline::path(&tr.track_key);
+            if local.is_file(){
+                if LOAD_GEN.load(Ordering::SeqCst)==my_gen {
+                    let _=tx.send(AppEvent::AudioReady{track:tr,path:local});
+                }
+                return;
+            }
+            if check_expiry && crate::backend::login_popup::can_renew(&session)
+                && (!session.is_file() || ytmusic::load_cookies(&session).is_ok_and(|b|b.sapisid.is_none())){
+                let _=tx.send(AppEvent::CheckSession(session.clone()));
+            }
             let vid = match tr.youtube_id.clone() {
                 Some(v) if !v.is_empty() => v,
                 _ => {
@@ -2092,6 +2241,9 @@ impl MvtApp {
                     let _ = tx.send(AppEvent::AudioReady { track: tr, path });
                 }
                 Err(e) => {
+                    if check_expiry && e.to_ascii_lowercase().contains("sign in"){
+                        let _=tx.send(AppEvent::CheckSession(session));
+                    }
                     let _ = tx.send(AppEvent::AudioFailed(e));
                 }
             }
@@ -2157,7 +2309,7 @@ impl MvtApp {
             self.start_play_track(tr);
             return;
         }
-        if self.autoplay && !self.loading_autoplay {
+        if self.autoplay && !self.loading_autoplay && !self.offline_queue {
             if let Some(cur) = self.current_track().cloned() {
                 self.loading_autoplay = true;
                 let tx = self.tx.clone();
@@ -2355,6 +2507,7 @@ impl MvtApp {
         if idx >= self.queue.len() {
             return;
         }
+        if self.queue_index == Some(idx) { self.reset_guide(); }
         let removed = self.queue.remove(idx);
         if self.queue.is_empty() {
             self.queue_index = None;
@@ -2682,7 +2835,8 @@ impl MvtApp {
                     .child(nav_item("nav-home", "icons/home.svg", self.tr("Beranda", "Home"), ActiveView::Home, cx))
                     .child(nav_item("nav-search", "icons/search.svg", self.tr("Cari Musik", "Search"), ActiveView::Search, cx))
                     .child(nav_item("nav-likes", "icons/heart.svg", self.tr("Lagu Disukai", "Liked Songs"), ActiveView::Likes, cx))
-                    .child(nav_item("nav-history", "icons/history.svg", self.tr("Riwayat", "History"), ActiveView::History, cx)),
+                    .child(nav_item("nav-history", "icons/history.svg", self.tr("Riwayat", "History"), ActiveView::History, cx))
+                    .child(nav_item("nav-offline","icons/download.svg","Offline",ActiveView::Offline,cx)),
             )
             .child(
                 div()
@@ -2897,7 +3051,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v4.0.7")),
+                            .child(div().text_color(t.text_muted).child("v4.1.0")),
                     ),
             )
     }
@@ -2908,7 +3062,6 @@ impl MvtApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let synced = self.cookies_found && self.cookies_has_sapisid;
         let is_focused = self.search_focus.is_focused(window);
         self.search_box_focused.store(is_focused, Ordering::Relaxed);
         let cursor_on = is_focused
@@ -3300,7 +3453,7 @@ impl MvtApp {
                                     cx.notify();
                                 }))
                                 .child(icon("icons/alert.svg", 14.0, t.accent_amber))
-                                .child(self.tr("Cookies belum siap", "Cookies not ready")),
+                                .child(if self.ytm_rejected { self.tr("Masuk kembali", "Sign in again") } else { self.tr("Cookies belum siap", "Cookies not ready") }),
                         )
                     })
                     .child({
@@ -3391,7 +3544,8 @@ impl MvtApp {
             })
             .hover(|s| s.bg(t.bg_card_hover))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.play_track_with_context(tr_play.clone(), ctx_list.clone());
+                let context=if this.active_view==ActiveView::Offline {this.offline.clone()}else{ctx_list.clone()};
+                this.play_track_with_context(tr_play.clone(), context);
                 cx.notify();
             }))
             .child(
@@ -3492,6 +3646,9 @@ impl MvtApp {
                         if is_liked { t.accent_rose } else { t.text_dim },
                     )),
             )
+            .when(self.active_view == ActiveView::Offline, |el| {
+                el.child(self.delete_download_button(&tr_rm_key, t, cx))
+            })
             .when_some(active_pl_id, |el, pid| {
                 let rm_key = tr_rm_key.clone();
                 let rm_title = tr_rm_title.clone();
@@ -4400,6 +4557,148 @@ impl MvtApp {
         container
     }
 
+    fn settings_toggle(
+        &self,
+        t: Theme,
+        cx: &mut Context<Self>,
+        ids: (&'static str, &'static str),
+        title: &'static str,
+        description: &'static str,
+        enabled: bool,
+        set: fn(&mut Self, bool),
+    ) -> impl IntoElement {
+        div()
+            .p_5()
+            .rounded_2xl()
+            .bg(t.bg_surface)
+            .border_1()
+            .border_color(t.border_strong)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(t.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child(description),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(ids.0)
+                            .cursor_pointer()
+                            .px_3p5()
+                            .py_2()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(if enabled {
+                                t.accent_teal
+                            } else {
+                                t.border
+                            })
+                            .bg(if enabled {
+                                rgba(0x14b8a626)
+                            } else {
+                                t.bg_card
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if enabled {
+                                t.text
+                            } else {
+                                t.text_muted
+                            })
+                            .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                set(this, true);
+                                cx.notify();
+                            }))
+                            .child(self.tr("Aktif", "On")),
+                    )
+                    .child(
+                        div()
+                            .id(ids.1)
+                            .cursor_pointer()
+                            .px_3p5()
+                            .py_2()
+                            .rounded_xl()
+                            .border_1()
+                            .border_color(if !enabled {
+                                t.accent_rose
+                            } else {
+                                t.border
+                            })
+                            .bg(if !enabled {
+                                t.accent_rose_soft
+                            } else {
+                                t.bg_card
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if !enabled {
+                                t.text
+                            } else {
+                                t.text_muted
+                            })
+                            .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                set(this, false);
+                                cx.notify();
+                            }))
+                            .child(self.tr("Nonaktif", "Off")),
+                    ),
+            )
+    }
+
+    fn back_button(&self, id: &'static str, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = |a| gpui::Rgba { a, ..t.accent_rose };
+        div()
+            .id(id)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .px_3p5()
+            .py_1p5()
+            .rounded_xl()
+            .bg(accent(0.22))
+            .border_1()
+            .border_color(accent(0.55))
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(t.text)
+            .hover(|s| s.bg(accent(0.34)).border_color(t.accent_rose))
+            .active(|s| s.bg(accent(0.42)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.go_back();
+                cx.notify();
+            }))
+            .child(div().text_sm().child("\u{2190}"))
+            .child(self.tr("Kembali", "Back"))
+    }
+
     fn render_settings(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let field_box = |id: &'static str,
                          value: String,
@@ -4448,7 +4747,9 @@ impl MvtApp {
                 .child(shown)
         };
 
-        let status_label = if !self.cookies_found {
+        let status_label = if self.ytm_rejected {
+            (self.tr("Sesi ditolak. Klik Login YouTube Music untuk masuk kembali.", "Session rejected. Click Login YouTube Music to sign in again.").to_string(), t.accent_amber)
+        } else if !self.cookies_found {
             (
                 self.tr(
                     "Belum ditemukan (default: D:\\MVTMusicStation\\Cookies\\cookies.txt)",
@@ -4461,7 +4762,7 @@ impl MvtApp {
             (
                 format!(
                     "{} ({})",
-                    self.tr("Ditemukan & SAPISID valid", "Found & SAPISID valid"),
+                    if self.ytm_synced {self.tr("Sesi aktif", "Signed in")} else {self.tr("Sesi belum terverifikasi", "Session not verified")},
                     self.cookies_path
                 ),
                 t.accent_teal,
@@ -4517,32 +4818,14 @@ impl MvtApp {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
+                    .child(self.back_button("set-back", t, cx))
                     .child(
                         div()
                             .text_xl()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(t.text)
                             .child(self.tr("Pengaturan MVT Music Station", "MVT Music Station Settings")),
-                    )
-                    .child(
-                        div()
-                            .id("set-back")
-                            .cursor_pointer()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_xl()
-                            .bg(t.bg_card)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_xs()
-                            .text_color(t.text)
-                            .hover(|s| s.bg(t.bg_card_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.go_back();
-                                cx.notify();
-                            }))
-                            .child(self.tr("← Kembali", "← Back")),
                     ),
             )
             .child(
@@ -4868,116 +5151,32 @@ impl MvtApp {
                         el.child(div().text_xs().text_color(t.accent_amber).child(note))
                     })
             })
-            .child(
-                div()
-                    .p_5()
-                    .rounded_2xl()
-                    .bg(t.bg_surface)
-                    .border_1()
-                    .border_color(t.border_strong)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child(self.tr(
-                                        "Sync Riwayat YouTube Music",
-                                        "YouTube Music History Sync",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_dim)
-                                    .child(self.tr(
-                                        "Kirim laporan putar & watchtime setelah 15 detik (pakai cookies.txt SAPISID) agar lagu baru ikut masuk ke riwayat & rekomendasi YT Music.",
-                                        "Send playback & watchtime pings after 15 seconds (via SAPISID cookies.txt) so new tracks feed into YT Music history & recommendations.",
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("set-ytm-hist-on")
-                                    .cursor_pointer()
-                                    .px_3p5()
-                                    .py_2()
-                                    .rounded_xl()
-                                    .border_1()
-                                    .border_color(if self.ytm_history_sync {
-                                        t.accent_teal
-                                    } else {
-                                        t.border
-                                    })
-                                    .bg(if self.ytm_history_sync {
-                                        rgba(0x14b8a626)
-                                    } else {
-                                        t.bg_card
-                                    })
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if self.ytm_history_sync {
-                                        t.text
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_ytm_history_sync(true);
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Aktif", "On")),
-                            )
-                            .child(
-                                div()
-                                    .id("set-ytm-hist-off")
-                                    .cursor_pointer()
-                                    .px_3p5()
-                                    .py_2()
-                                    .rounded_xl()
-                                    .border_1()
-                                    .border_color(if !self.ytm_history_sync {
-                                        t.accent_rose
-                                    } else {
-                                        t.border
-                                    })
-                                    .bg(if !self.ytm_history_sync {
-                                        t.accent_rose_soft
-                                    } else {
-                                        t.bg_card
-                                    })
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if !self.ytm_history_sync {
-                                        t.text
-                                    } else {
-                                        t.text_muted
-                                    })
-                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_ytm_history_sync(false);
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Nonaktif", "Off")),
-                            ),
+            .child(self.scroll_settings(t, cx))
+            .children([
+                self.settings_toggle(
+                    t, cx, ("set-ytm-hist-on", "set-ytm-hist-off"),
+                    self.tr("Sync Riwayat YouTube Music", "YouTube Music History Sync"),
+                    self.tr(
+                        "Kirim laporan putar & watchtime setelah 15 detik (pakai cookies.txt SAPISID) agar lagu baru ikut masuk ke riwayat & rekomendasi YT Music.",
+                        "Send playback & watchtime pings after 15 seconds (via SAPISID cookies.txt) so new tracks feed into YT Music history & recommendations.",
                     ),
-            )
+                    self.ytm_history_sync, Self::set_ytm_history_sync,
+                ),
+                #[cfg(windows)]
+                self.settings_toggle(
+                    t, cx, ("set-startup-on", "set-startup-off"),
+                    self.tr("Mulai Bersama Windows", "Start with Windows"),
+                    self.tr(
+                        "Buka MVT Music Station otomatis saat masuk ke Windows.",
+                        "Open MVT Music Station automatically when you sign in to Windows.",
+                    ),
+                    self.windows_startup,
+                    |this, enabled| match crate::startup::set(enabled) {
+                        Ok(()) => this.windows_startup = enabled,
+                        Err(err) => this.set_toast(format!("Windows Startup: {err}"), true),
+                    },
+                ),
+            ])
             .child(
                 div()
                     .p_5()
@@ -6017,24 +6216,7 @@ impl MvtApp {
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .id("np-back")
-                        .cursor_pointer()
-                        .px_3p5()
-                        .py_1p5()
-                        .rounded_xl()
-                        .bg(t.bg_card)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_xs()
-                        .text_color(t.text)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.go_back();
-                            cx.notify();
-                        }))
-                        .child(self.tr("← Kembali", "← Back")),
-                )
+                .child(self.back_button("np-back", t, cx))
                 .child(
                     div()
                         .text_xs()
@@ -6424,6 +6606,7 @@ impl MvtApp {
                                         .items_center()
                                         .gap_2()
                                         .flex_shrink_0()
+                                        .child(self.download_button(false,t,cx))
                                         .child(
                                             div()
                                                 .id("np-add-pl")
@@ -6709,19 +6892,14 @@ impl MvtApp {
                                                                     this.lyrics_data
                                                                         .as_ref()
                                                                         .map(|l| {
-                                                                            l.lines
-                                                                                .iter()
-                                                                                .map(|ln| {
-                                                                                    ln.text
-                                                                                        .as_str()
-                                                                                })
-                                                                                .collect::<Vec<_>>()
-                                                                                .join("\n")
+                                                                            lyric_edits::editor_text(l,&this.guide.latin,this.guide.original)
                                                                         })
                                                                         .unwrap_or_default()
                                                                 } else {
                                                                     String::new()
                                                                 };
+                                                                this.guide.cancel();
+                                                                this.guide.ai=false;
                                                                 this.lyrics_draft = current_text;
                                                                 this.lyrics_cursor =
                                                                     this.lyrics_draft.len();
@@ -6779,7 +6957,7 @@ impl MvtApp {
                                                             s.bg(t.bg_card_hover).text_color(t.text)
                                                         })
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.show_lyrics = !this.show_lyrics;
+                                                            this.toggle_guide();
                                                             cx.notify();
                                                         }))
                                                         .child(if self.show_lyrics {
@@ -6790,6 +6968,7 @@ impl MvtApp {
                                                 )
                                         }),
                                 )
+                                .when(self.show_lyrics && !editing_this, |el|el.child(self.guide_controls(t,cx)))
                                 .when(self.show_lyrics, |el| {
                                     if editing_this {
                                         let key_for_save = track.track_key.clone();
@@ -7435,26 +7614,8 @@ impl MvtApp {
                                                     "Searching Romaji / alphabet lyrics...",
                                                 )),
                                         )
-                                    } else if let Some(data) = self.lyrics_data.as_ref() {
-                                        let mut list_col = div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .pt_2();
-                                        for line in &data.lines {
-                                            if line.text.trim().is_empty() {
-                                                list_col = list_col.child(div().h(px(14.0)));
-                                            } else {
-                                                list_col = list_col.child(
-                                                    div()
-                                                        .text_size(px(16.0))
-                                                        .line_height(px(26.0))
-                                                        .text_color(t.text_muted)
-                                                        .child(line.text.clone()),
-                                                );
-                                            }
-                                        }
-                                        el.child(list_col)
+                                    } else if self.lyrics_data.is_some() {
+                                        el.child(self.guide_list(false, t, cx))
                                     } else {
                                         el.child(
                                             div()
@@ -8762,33 +8923,6 @@ impl MvtApp {
         let spec = self.audio.spectrum(is_playing_now);
         let bar_count = 28usize;
 
-        // Ambil seluruh baris lirik untuk panel Lyrics interaktif (read-only, klik baris untuk seek)
-        let mut lyric_active_idx: Option<usize> = None;
-        let mut lyric_synced = false;
-        let mut lyric_lines: Vec<(usize, Option<f64>, String)> = Vec::new();
-        if let Some(ld) = &self.lyrics_data {
-            lyric_synced = ld.synced;
-            if !ld.lines.is_empty() {
-                if ld.synced {
-                    let mut idx = 0usize;
-                    for (i, line) in ld.lines.iter().enumerate() {
-                        if let Some(ts) = line.time_sec {
-                            if ts <= self.current_sec + 0.25 {
-                                idx = i;
-                            }
-                        }
-                    }
-                    lyric_active_idx = Some(idx);
-                }
-                lyric_lines = ld
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .map(|(i, line)| (i, line.time_sec, line.text.clone()))
-                    .collect();
-            }
-        }
-
         let border_glow = crate::theme::rgb_with_alpha(pal.c1, 0x80);
         let bloom_a = crate::theme::rgb_with_alpha(pal.c1, 0x2a);
         let bloom_b = crate::theme::rgb_with_alpha(pal.c3, 0x22);
@@ -9079,112 +9213,21 @@ impl MvtApp {
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(t.accent_teal)
-                                            .child(self.tr("Lirik Tersinkron", "Synced Lyrics")),
+                                            .child(if self.lyrics_data.as_ref().is_some_and(|d|d.synced) && !self.guide.sync_off {
+                                                self.tr("Lirik Tersinkron","Synced Lyrics")
+                                            }else{self.tr("Lirik","Lyrics")}),
                                     )
-                                    .when(lyric_synced, |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(t.text_dim)
-                                                .child(self.tr("Klik baris", "Click to seek")),
-                                        )
-                                    }),
+                                    .child(div().id("mini-lyrics-toggle").cursor_pointer().px_2().py_1().rounded_full().bg(t.accent_rose_soft)
+                                        .text_xs().text_color(t.text).hover(|s|s.bg(t.bg_card_hover))
+                                        .on_click(cx.listener(|this,_,_,cx|{this.toggle_guide();cx.notify()}))
+                                        .child(if self.show_lyrics{self.tr("Sembunyikan","Hide")}else{self.tr("Tampilkan","Show")})),
                             )
-                            .child(if !lyric_lines.is_empty() {
-                                div()
-                                    .id("spatial-lyrics-scroll")
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .overflow_y_scroll()
-                                    .pr_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .children(lyric_lines.into_iter().map(|(i, ts_opt, text)| {
-                                        let is_active = lyric_active_idx == Some(i);
-                                        let can_seek = ts_opt.is_some();
-                                        div()
-                                            .id(SharedString::from(format!("spatial-lyric-{}", i)))
-                                            .when(can_seek, |el| el.cursor_pointer())
-                                            .w_full()
-                                            .px_2p5()
-                                            .py_1p5()
-                                            .rounded_lg()
-                                            .border_1()
-                                            .border_color(if is_active {
-                                                crate::theme::rgb_with_alpha(pal.c2, 0xaa)
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .bg(if is_active {
-                                                linear_gradient(
-                                                    90.0,
-                                                    linear_color_stop(
-                                                        crate::theme::rgb_with_alpha(pal.c1, 0x4c),
-                                                        0.0,
-                                                    ),
-                                                    linear_color_stop(
-                                                        crate::theme::rgb_with_alpha(pal.c3, 0x34),
-                                                        1.0,
-                                                    ),
-                                                )
-                                            } else {
-                                                linear_gradient(
-                                                    90.0,
-                                                    linear_color_stop(rgba(0x00000000), 0.0),
-                                                    linear_color_stop(rgba(0x00000000), 1.0),
-                                                )
-                                            })
-                                            .when(is_active, |el| {
-                                                el.shadow(vec![BoxShadow {
-                                                    color: crate::theme::rgb_with_alpha(
-                                                        pal.c1, 0x44,
-                                                    )
-                                                    .into(),
-                                                    offset: point(px(0.0), px(2.0)),
-                                                    blur_radius: px(10.0),
-                                                    spread_radius: px(-2.0),
-                                                    inset: false,
-                                                }])
-                                            })
-                                            .hover(|s| {
-                                                if can_seek {
-                                                    s.bg(rgba(0xffffff18))
-                                                } else {
-                                                    s
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(ts) = ts_opt {
-                                                    this.current_sec = ts;
-                                                    this.audio.seek(ts);
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .text_xs()
-                                            .font_weight(if is_active {
-                                                gpui::FontWeight::BOLD
-                                            } else {
-                                                gpui::FontWeight::SEMIBOLD
-                                            })
-                                            .text_color(if is_active {
-                                                t.text
-                                            } else {
-                                                t.text_muted
-                                            })
-                                            .child(text)
-                                    }))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_dim)
-                                    .child(self.tr(
-                                        "Lirik belum tersedia untuk lagu ini.",
-                                        "No lyrics available for this track yet.",
-                                    ))
-                                    .into_any_element()
+                            .when(self.show_lyrics,|el|if self.lyrics_data.is_some(){
+                                el.child(self.guide_list(true,t,cx))
+                            }else{
+                                el.child(div().text_xs().text_color(t.text_dim).child(if self.lyrics_loading{"..."}else{self.tr("Lirik belum tersedia","Lyrics unavailable")}))
                             }),
+
                     ),
             )
             .child(
@@ -9201,6 +9244,7 @@ impl MvtApp {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(self.download_button(true,t,cx))
                             .child(
                                 div()
                                     .id("spatial-add-pl")
@@ -9261,6 +9305,7 @@ impl MvtApp {
                             .text_color(t.text)
                             .hover(|s| s.bg(t.bg_card_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.show_lyrics{this.toggle_guide();}
                                 if this.current_track().is_some() {
                                     this.navigate_to(ActiveView::NowPlaying);
                                     cx.notify();
@@ -9344,6 +9389,17 @@ impl Render for MvtApp {
                 );
                 for (i, tr) in list.iter().enumerate() {
                     col = col.child(self.render_track_row(i, tr.clone(), list.clone(), t, cx));
+                }
+                col.into_any_element()
+            }
+            ActiveView::Offline => {
+                let mut col=div().flex().flex_col().gap_2().pb_8()
+                    .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).text_color(t.text).child(format!("Offline ({})",self.offline.len())));
+                if self.offline.is_empty(){
+                    col=col.child(div().text_sm().text_color(t.text_dim).child(self.tr("Putar lagu dan klik Unduh di Sedang Diputar.","Play a track and click Download in Now Playing.")));
+                }
+                for (i,tr) in self.offline.iter().enumerate(){
+                    col=col.child(self.render_track_row(i,tr.clone(),Vec::new(),t,cx));
                 }
                 col.into_any_element()
             }
@@ -9961,17 +10017,16 @@ impl Render for MvtApp {
                                             .min_h(px(0.0))
                                             .overflow_y_scroll()
                                             .track_scroll(&self.main_scroll)
-                                            .on_scroll_wheel(cx.listener(
+                                            // Consume the wheel on the inner content before GPUI's native
+                                            // scroll listener mutates the parent offset in the bubble phase.
+                                            .child(div().w_full().min_h_full().flex_shrink_0()
+                                            .on_scroll(cx.listener(
                                                 |this, ev: &ScrollWheelEvent, _, cx| {
+                                                    cx.stop_propagation();
                                                     if ev.modifiers.control {
                                                         return;
                                                     }
-                                                    let dy = match ev.delta {
-                                                        ScrollDelta::Lines(p) => p.y * 24.0,
-                                                        ScrollDelta::Pixels(p) => {
-                                                            f32::from(p.y) * 0.45
-                                                        }
-                                                    };
+                                                    let dy = scroll::distance(ev.delta, this.scroll_speed);
                                                     if dy.abs() < 0.01 {
                                                         return;
                                                     }
@@ -9989,10 +10044,17 @@ impl Render for MvtApp {
                                                         this.main_scroll_last_tick =
                                                             std::time::Instant::now();
                                                     }
-                                                    this.main_scroll_target_y =
-                                                        (this.main_scroll_target_y + dy).min(0.0);
+                                                    let limit = f32::from(this.main_scroll.max_offset().y).max(0.);
+                                                    (this.main_scroll_target_y, this.main_scroll_velocity) =
+                                                        scroll::retarget(
+                                                            actual_y,
+                                                            this.main_scroll_target_y,
+                                                            this.main_scroll_velocity,
+                                                            dy,
+                                                            this.scroll_speed,
+                                                            limit,
+                                                        );
                                                     this.main_scroll_active = true;
-                                                    cx.stop_propagation();
                                                     cx.notify();
                                                 },
                                             ))
@@ -10002,7 +10064,7 @@ impl Render for MvtApp {
                                             .flex()
                                             .flex_col()
                                             .gap_5()
-                                            .child(main_content)
+                                            .child(main_content))
                                             .into_any_element()
                                     })
                                     .when(self.queue_open && !is_now_playing, |el| {

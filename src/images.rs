@@ -93,8 +93,9 @@ impl ThumbLoader {
             }
         }
 
+        if !crate::app::UI_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {return None}
         let mut set = self.in_flight.lock().unwrap();
-        if set.contains(url) {
+        if set.len() >= 4 || set.contains(url) {
             return None;
         }
         set.insert(url.to_string());
@@ -156,6 +157,7 @@ impl ThumbLoader {
                 return;
             };
             for url in pending {
+                if !crate::app::UI_VISIBLE.load(std::sync::atomic::Ordering::Relaxed){ break; }
                 {
                     let mut set = in_flight.lock().unwrap();
                     if set.contains(&url) {

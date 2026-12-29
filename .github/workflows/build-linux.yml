@@ -155,6 +155,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Prepare release notes
+        run: |
+          version="${{ needs.build-linux.outputs.version }}"
+          notes="docs/releases/$version.md"
+          if [ -f "$notes" ]; then
+            cp "$notes" release-notes.md
+          else
+            echo "MVT Music Station Desktop $version" > release-notes.md
+          fi
+
       - name: Download all built assets
         uses: actions/download-artifact@v4
         with:
@@ -166,13 +177,8 @@ jobs:
         with:
           tag_name: v${{ needs.build-linux.outputs.version }}
           name: MVT Music Station v${{ needs.build-linux.outputs.version }}
-          body: |
-            ### Installer Siap Pakai
-            - **Windows (x64):** `MVT-Music-Station-${{ needs.build-linux.outputs.version }}-Setup.exe` *(sudah termasuk `yt-dlp.exe` & `ffmpeg.exe`)*
-            - **Linux Universal (Fedora, Arch/CachyOS, Ubuntu, dll.):** `MVT-Music-Station-${{ needs.build-linux.outputs.version }}-x86_64.AppImage`
-            - **Linux Portable Archive:** `MVT-Music-Station-${{ needs.build-linux.outputs.version }}-linux-x86_64.tar.gz`
-
-            *Catatan Linux: pastikan `yt-dlp` dan `ffmpeg` sudah terpasang di sistem (`sudo pacman -S yt-dlp ffmpeg` atau `sudo dnf install yt-dlp ffmpeg`).*
+          body_path: release-notes.md
+          overwrite_files: false
           files: |
             dist/*
           generate_release_notes: false

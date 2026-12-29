@@ -39,28 +39,30 @@ pub fn load_cookies(path: &Path) -> Result<CookieBundle, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Gagal membaca cookies.txt ({}): {}", path.display(), e))?;
 
-    let mut pairs: HashMap<String, String> = HashMap::new();
-    for line in content.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        let cols: Vec<&str> = l.split('\t').collect();
-        if cols.len() < 7 {
-            continue;
-        }
-        let domain = cols[0].to_lowercase();
-        if !(domain.contains("youtube.com") || domain.contains("google.com")) {
-            continue;
-        }
-        let name = cols[5].trim();
-        let val = cols[6].trim();
-        if !name.is_empty() {
-            // Prioritaskan domain youtube.com untuk nama yang sama
-            if domain.contains("youtube.com") || !pairs.contains_key(name) {
-                pairs.insert(name.to_string(), val.to_string());
-            }
-        }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    Ok(parse_session(&content,now))
+}
+
+fn parse_session(content:&str, now:u64)->CookieBundle {
+    let mut pairs: HashMap<String,String>=HashMap::new();
+    let mut specific=std::collections::HashSet::new();
+    for line in content.lines(){
+        let line=line.trim_start_matches('\u{feff}');
+        let line=line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        if line.starts_with('#'){continue}
+        let cols:Vec<_>=line.splitn(7,'\t').collect();
+        if cols.len()!=7{continue}
+        // Only send cookies scoped to this request host. Never blend Google and YouTube sessions.
+        let domain=cols[0].trim_start_matches('.').to_ascii_lowercase();
+        let host=domain=="music.youtube.com";
+        if !host && !(domain=="youtube.com" && (cols[0].starts_with('.')||cols[1].eq_ignore_ascii_case("TRUE"))){continue}
+        if !matches!(cols[2],"/"|"/youtubei"|"/youtubei/"|"/youtubei/v1"|"/youtubei/v1/"){continue}
+        let expires=cols[4].parse::<u64>().unwrap_or(0);
+        if expires!=0 && expires<=now{continue}
+        let (name,value)=(cols[5].trim(),cols[6].trim());
+        if name.is_empty() || value.is_empty() || name.contains([';','=']) || value.contains(';'){continue}
+        if host{specific.insert(name);}
+        if host || !specific.contains(name){pairs.insert(name.to_owned(),value.to_owned());}
     }
 
     let sapisid = pairs
@@ -75,10 +77,7 @@ pub fn load_cookies(path: &Path) -> Result<CookieBundle, String> {
         .collect::<Vec<_>>()
         .join("; ");
 
-    Ok(CookieBundle {
-        cookie_header,
-        sapisid,
-    })
+    CookieBundle { cookie_header, sapisid }
 }
 
 const CLIENT_VERSION: &str = "1.20261213.16.00";
@@ -102,7 +101,9 @@ fn make_sapisid_hash(sapisid: &str) -> String {
     )
 }
 
+pub const SESSION_REJECTED:&str = "Buka Pengaturan dan masuk kembali ke YouTube Music.";
 fn is_logged_in_response(data: &Value) -> bool {
+    if data["responseContext"]["mainAppWebResponseContext"]["loggedOut"].as_bool()==Some(true){return false}
     let Some(params_arr) = data["responseContext"]["serviceTrackingParams"].as_array() else {
         return true;
     };
@@ -111,7 +112,12 @@ fn is_logged_in_response(data: &Value) -> bool {
             if let Some(items) = svc["params"].as_array() {
                 for it in items {
                     if it["key"].as_str() == Some("logged_in") {
-                        return it["value"].as_str() == Some("1");
+                        return match &it["value"]{
+                            Value::Bool(value)=>*value,
+                            Value::Number(value)=>value.as_u64()==Some(1),
+                            Value::String(value)=>matches!(value.as_str(),"1"|"true"),
+                            _=>false,
+                        };
                     }
                 }
             }
@@ -160,12 +166,13 @@ async fn browse_innertube(
         .await
         .map_err(|e| e.to_string())?;
 
+    if resp.status()==reqwest::StatusCode::UNAUTHORIZED { return Err(SESSION_REJECTED.into()); }
     if !resp.status().is_success() {
         return Err(format!("YouTube Music API error ({})", resp.status()));
     }
     let data = resp.json::<Value>().await.map_err(|e| e.to_string())?;
     if !is_logged_in_response(&data) {
-        return Err("Cookies ditolak/sudah dirotasi oleh Google (logged_in=0). Ekspor ulang cookies.txt dari jendela Private/Incognito di music.youtube.com lalu langsung tutup jendelanya.".into());
+        return Err(SESSION_REJECTED.into());
     }
     Ok(data)
 }
@@ -441,6 +448,7 @@ pub async fn fetch_home_shelves(
     cookies_path: &Path,
 ) -> Result<Vec<YTMusicShelf>, String> {
     let cookies = load_cookies(cookies_path)?;
+    if cookies.sapisid.is_none(){return Err(SESSION_REJECTED.into());}
     let data = browse_innertube(client, &cookies, "FEmusic_home").await?;
 
     let mut shelves: Vec<YTMusicShelf> = Vec::new();
@@ -846,7 +854,7 @@ pub async fn report_playback_history(
     }
     let data = resp.json::<Value>().await.map_err(|e| e.to_string())?;
     if !is_logged_in_response(&data) {
-        return Err("Cookies YT Music tidak lagi login (logged_in=0).".into());
+        return Err(SESSION_REJECTED.into());
     }
 
     let cpn = generate_cpn();
@@ -905,4 +913,31 @@ pub async fn report_playback_history(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn scoped_session(){
+        let c=parse_session(concat!(
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ttest\n",
+            ".google.com\tTRUE\t/\tTRUE\t0\tOTHER\twrong\n",
+            "music.youtube.com\tFALSE\t/\tTRUE\t900\tSAPISID\thost\n",
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tparent\n",
+            ".youtube.com\tTRUE\t/\tTRUE\t1\tOLD\texpired\n",
+            "notyoutube.com\tTRUE\t/\tTRUE\t0\tOTHER\twrong\n"
+        ),500);
+        assert!(c.cookie_header.contains("SID=test"));
+        assert!(!c.cookie_header.contains("OTHER") && !c.cookie_header.contains("OLD"));
+        assert_eq!(c.sapisid.as_deref(),Some("host"));
+    }
+    #[test]
+    fn response_flags(){
+        for (flag,valid) in [(json!("0"),false),(json!(false),false),(json!(0),false),(json!("1"),true),(json!(1),true),(json!(true),true)]{
+            let data=json!({"responseContext":{"serviceTrackingParams":[{"service":"GFEEDBACK","params":[{"key":"logged_in","value":flag}]}]}});
+            assert_eq!(is_logged_in_response(&data),valid);
+        }
+        assert!(!is_logged_in_response(&json!({"responseContext":{"mainAppWebResponseContext":{"loggedOut":true}}})));
+    }
 }

@@ -62,7 +62,12 @@ pub fn find_yt_dlp_path() -> PathBuf {
         }
     }
     #[cfg(not(target_os = "windows"))]
-    for rel in ["bin/yt-dlp", "yt-dlp", "/usr/bin/yt-dlp", "/usr/local/bin/yt-dlp"] {
+    for rel in [
+        "bin/yt-dlp",
+        "yt-dlp",
+        "/usr/bin/yt-dlp",
+        "/usr/local/bin/yt-dlp",
+    ] {
         let p = PathBuf::from(rel);
         if p.exists() {
             return p;
@@ -152,7 +157,11 @@ fn find_any_downloaded_audio(vid: &str) -> Option<PathBuf> {
 
 fn remove_partial(vid: &str) {
     let cache_dir = get_cache_dir();
-    for ext in ["m4a", "mp3", "ogg", "flac", "wav", "webm", "opus", "mp4", "part", "ytdl"] {
+    for ext in [
+        "m4a", "mp3", "ogg", "flac", "wav", "webm", "opus", "mp4", "part", "ytdl",
+    ] {
+        let _ = std::fs::remove_file(cache_dir.join(format!("{}.{}.part", vid, ext)));
+        let _ = std::fs::remove_file(cache_dir.join(format!("{}.{}.ytdl", vid, ext)));
         let _ = std::fs::remove_file(cache_dir.join(format!("{}.{}", vid, ext)));
     }
 }
@@ -256,132 +265,140 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
     let output_tpl = cache_dir.join(format!("{}.%(ext)s", clean_vid));
     let output_tpl_str = output_tpl.to_string_lossy().to_string();
 
-    let run_attempt = |cookie_path: Option<&PathBuf>,
-                       player_client: Option<&str>,
-                       fmt: Option<&str>,
-                       sort_spec: Option<&str>|
-     -> Result<PathBuf, String> {
-        remove_partial(&clean_vid);
-        let mut cmd = Command::new(&ytdlp);
-        if let Some(cp) = cookie_path {
-            cmd.args(["--cookies", cp.to_str().unwrap_or("cookies.txt")]);
-        }
-        if let Some(pc) = player_client {
-            cmd.args(["--extractor-args", &format!("youtube:player_client={}", pc)]);
-        }
-        if let Some(f) = fmt {
-            cmd.args(["-f", f]);
-        }
-        if let Some(s) = sort_spec {
-            cmd.args(["-S", s]);
-        }
-        cmd.args([
-            "--no-playlist",
-            "--no-warnings",
-            "--force-ipv4",
-            "--concurrent-fragments",
-            "4",
-            "--extractor-retries",
-            "1",
-            "--retries",
-            "1",
-            "--fragment-retries",
-            "1",
-            "--socket-timeout",
-            "6",
-            "-o",
-            &output_tpl_str,
-            &url,
-        ]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Gagal menjalankan yt-dlp ({}): {}", ytdlp.display(), e))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("yt-dlp error: {}", stderr.trim()));
-        }
-        let downloaded = find_any_downloaded_audio(&clean_vid)
-            .ok_or_else(|| "File audio hasil unduhan tidak ditemukan.".to_string())?;
-        let ext = downloaded
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        // Konversi WebM/Opus/MP4/MKV/M4A ke MP3 agar terhindar dari panic init Symphonia di rodio 0.20.1
-        if matches!(ext.as_str(), "webm" | "opus" | "mp4" | "mkv" | "m4a" | "aac") {
-            if find_ffmpeg_path().is_some() {
-                let mp3 = transcode_to_mp3(&downloaded, &clean_vid)?;
-                let _ = std::fs::remove_file(&downloaded);
-                Ok(mp3)
+    let run_attempt =
+        |cookie_path: Option<&PathBuf>, fmt: &str, timeout: u64| -> Result<PathBuf, String> {
+            remove_partial(&clean_vid);
+            let mut cmd = Command::new(&ytdlp);
+            cmd.args([
+                "--ignore-config",
+                "--no-progress",
+                "--abort-on-unavailable-fragments",
+                "-f",
+                fmt,
+            ]);
+            let snapshot = cookie_snapshot(cookie_path)?;
+            if let Some(file) = snapshot.as_ref() {
+                cmd.arg("--cookies").arg(file.as_os_str());
+            }
+            cmd.args([
+                "--no-playlist",
+                "--no-warnings",
+                "--force-ipv4",
+                "--concurrent-fragments",
+                "4",
+                "--extractor-retries",
+                "1",
+                "--retries",
+                "1",
+                "--fragment-retries",
+                "1",
+                "--socket-timeout",
+                "6",
+                "-o",
+                &output_tpl_str,
+                &url,
+            ]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            run_audio_command(&mut cmd, std::time::Duration::from_secs(timeout))?;
+            let downloaded = find_any_downloaded_audio(&clean_vid)
+                .ok_or_else(|| "File audio hasil unduhan tidak ditemukan.".to_string())?;
+            let ext = downloaded
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            // Konversi WebM/Opus/MP4/MKV/M4A ke MP3 agar terhindar dari panic init Symphonia di rodio 0.20.1
+            if matches!(
+                ext.as_str(),
+                "webm" | "opus" | "mp4" | "mkv" | "m4a" | "aac"
+            ) {
+                if find_ffmpeg_path().is_some() {
+                    let mp3 = transcode_to_mp3(&downloaded, &clean_vid)?;
+                    let _ = std::fs::remove_file(&downloaded);
+                    Ok(mp3)
+                } else {
+                    Ok(downloaded)
+                }
             } else {
                 Ok(downloaded)
             }
-        } else {
-            Ok(downloaded)
-        }
+        };
+
+    // Prefer audio-only HLS. A rejected media URL does not mean the account logged out.
+    let primary = "bestaudio[protocol^=m3u8]/bestaudio[ext=m4a]/bestaudio";
+    let direct = "bestaudio[protocol=https][ext=m4a]/bestaudio[protocol=https]/bestaudio";
+    let first = match run_attempt(None, primary, 18) {
+        Ok(p) => return Ok(p),
+        Err(e) => e,
     };
-
-    let fmt_primary = "140/bestaudio[ext=m4a][abr>=96]/bestaudio[ext=m4a]/bestaudio[ext=mp3]";
-    let fmt_fallback = "251/bestaudio[acodec=opus]/140/bestaudio[ext=m4a]/bestaudio";
-    let fmt_any = "ba*/b*/bestaudio/18/best";
-
-    let mut last_err = String::new();
-    let mut first_cookie_err: Option<String> = None;
-    let mut attempts: Vec<(bool, Option<&PathBuf>, Option<&str>, Option<&str>, Option<&str>, u64)> =
-        Vec::new();
-
-    // Saat cookies.txt tersedia, prioritaskan percobaan DENGAN cookies lebih dulu
-    // agar tidak memicu bot-check YouTube akibat 4 request tanpa cookies di awal.
-    if let Some(cp) = cookies_opt {
-        attempts.push((true, Some(cp), None, Some(fmt_primary), Some("abr,asr"), 0));
-        attempts.push((true, Some(cp), None, Some(fmt_fallback), None, 80));
-        attempts.push((true, Some(cp), Some("tv,web_safari"), Some(fmt_any), None, 80));
-        attempts.push((true, Some(cp), None, None, None, 80));
+    let msg = first.to_ascii_lowercase();
+    let auth =
+        msg.contains("sign in") || msg.contains("login required") || msg.contains("private video");
+    if msg.contains("video has been removed")
+        || (auth && cookies_opt.is_none())
+        || msg.contains("429")
+    {
+        remove_partial(&clean_vid);
+        return Err(first);
     }
+    let result = run_attempt(cookies_opt, if auth { primary } else { direct }, 18);
+    if result.is_err() {
+        remove_partial(&clean_vid);
+    }
+    result
+}
 
-    // Fallback tanpa cookies jika diperlukan
-    attempts.push((false, None, None, Some(fmt_primary), Some("abr,asr"), 80));
-    attempts.push((false, None, Some("android_vr,ios,web"), Some(fmt_primary), Some("abr,asr"), 80));
-    attempts.push((false, None, Some("mweb,tv_simply,web_safari"), Some(fmt_fallback), None, 80));
-    attempts.push((false, None, Some("android,ios"), Some(fmt_any), None, 80));
-    attempts.push((false, None, None, None, None, 80));
+// yt-dlp writes changes back to --cookies on exit. Each worker gets a private
+// snapshot so concurrent downloads cannot truncate the saved login.
+fn cookie_snapshot(path: Option<&PathBuf>) -> Result<Option<tempfile::TempPath>, String> {
+    let Some(path) = path else { return Ok(None) };
+    let temp = tempfile::NamedTempFile::new()
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    std::fs::copy(path, &temp).map_err(|e| e.to_string())?;
+    Ok(Some(temp))
+}
 
-    for (used_cookies, cookie_path, client, fmt, sort_spec, delay_ms) in attempts {
-        if delay_ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        }
-        match run_attempt(cookie_path, client, fmt, sort_spec) {
-            Ok(p) => return Ok(p),
-            Err(e) => {
-                let lower = e.to_ascii_lowercase();
-                let is_permanent = lower.contains("video unavailable")
-                    || lower.contains("private video")
-                    || lower.contains("this video has been removed")
-                    || lower.contains("account associated with this video has been terminated");
-                if used_cookies && first_cookie_err.is_none() {
-                    first_cookie_err = Some(e.clone());
-                }
-                last_err = e;
-                if is_permanent {
-                    break;
-                }
+fn run_audio_command(cmd: &mut Command, limit: std::time::Duration) -> Result<(), String> {
+    use std::io::{Read, Seek};
+    use std::process::Stdio;
+    let mut errors = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone().map_err(|e| e.to_string())?)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => {
+                errors.rewind().map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                errors
+                    .take(4096)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                return Err(format!("yt-dlp: {}", String::from_utf8_lossy(&buf).trim()));
+            }
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(other
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Audio download timed out".into()));
             }
         }
     }
-
-    remove_partial(&clean_vid);
-    // Jangan timpa error asli dari percobaan cookies dengan error fallback tanpa cookies
-    if let Some(ce) = first_cookie_err {
-        if last_err.to_ascii_lowercase().contains("sign in to confirm") {
-            return Err(ce);
-        }
-    }
-    Err(last_err)
 }
 
 fn parse_ytdlp_entry(v: &serde_json::Value) -> Option<Track> {
@@ -432,8 +449,9 @@ pub fn resolve_youtube_url(url: &str, cookies_opt: Option<&PathBuf>) -> Result<V
 
     let run_resolve = |cookie_path: Option<&PathBuf>| -> Result<Vec<Track>, String> {
         let mut cmd = Command::new(&ytdlp);
-        if let Some(cp) = cookie_path {
-            cmd.args(["--cookies", cp.to_str().unwrap_or("cookies.txt")]);
+        let snapshot = cookie_snapshot(cookie_path)?;
+        if let Some(file) = snapshot.as_ref() {
+            cmd.arg("--cookies").arg(file.as_os_str());
         }
         cmd.args([
             "--flat-playlist",
@@ -482,5 +500,36 @@ pub fn resolve_youtube_url(url: &str, cookies_opt: Option<&PathBuf>) -> Result<V
                 Err(first_err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    #[test]
+    fn private_copy_does_not_change_saved_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("session.txt");
+        std::fs::write(&src, "synthetic").unwrap();
+        let tmp = cookie_snapshot(Some(&src)).unwrap().unwrap();
+        std::fs::write(&tmp, "changed").unwrap();
+        assert_eq!(std::fs::read_to_string(src).unwrap(), "synthetic");
+        let path = tmp.to_path_buf();
+        drop(tmp);
+        assert!(!path.exists());
+    }
+    #[test]
+    #[ignore = "Requires network, yt-dlp, ffmpeg and isolated TEMP"]
+    fn fresh_playback() {
+        let vid = std::env::var("MVT_TEST_VIDEO").unwrap();
+        let now = std::time::Instant::now();
+        let p = download_audio(&vid, None).unwrap();
+        let elapsed = now.elapsed();
+        let file = std::io::BufReader::new(std::fs::File::open(&p).unwrap());
+        assert!(rodio::Decoder::new(file).unwrap().take(4096).count() == 4096);
+        println!("Cold {:?}, bytes {}", elapsed, p.metadata().unwrap().len());
+        let start = std::time::Instant::now();
+        assert_eq!(download_audio(&vid, None).unwrap(), p);
+        println!("Cached {:?}", start.elapsed());
     }
 }

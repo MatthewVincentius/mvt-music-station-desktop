@@ -91,6 +91,7 @@ impl<S: Source<Item = i16>> Iterator for TapSource<S> {
     #[inline]
     fn next(&mut self) -> Option<i16> {
         let s = self.inner.next()?;
+        if !crate::app::UI_VISIBLE.load(std::sync::atomic::Ordering::Relaxed){return Some(s)}
         self.accum += (s as f32) / 32768.0;
         self.ch_idx += 1;
         if self.ch_idx >= self.channels {
@@ -196,6 +197,7 @@ pub struct AudioSnapshot {
     pub is_playing: bool,
     pub pending_start: bool,
     pub position_sec: f64,
+    pub sampled_at: Option<std::time::Instant>,
     pub duration_sec: f64,
     pub finished: bool,
     pub error: Option<String>,
@@ -651,6 +653,7 @@ impl AudioEngine {
                 if playing {
                     let elapsed = started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
                     let pos = pos_base + elapsed;
+                    g.sampled_at = Some(std::time::Instant::now());
                     g.position_sec = if track_dur > 0.0 { pos.min(track_dur) } else { pos };
                 }
                 if has_track && !g.pending_start {

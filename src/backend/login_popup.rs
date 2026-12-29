@@ -53,7 +53,9 @@ impl LoginTarget {
                     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
                     PathBuf::from(home).join(".local").join("share")
                 });
-            base.join("mvt-music-station").join("cookies").join(filename)
+            base.join("mvt-music-station")
+                .join("cookies")
+                .join(filename)
         }
     }
 
@@ -85,7 +87,9 @@ impl LoginTarget {
                     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
                     PathBuf::from(home).join(".local").join("share")
                 });
-            base.join("mvt-music-station").join("login-profile").join(sub)
+            base.join("mvt-music-station")
+                .join("login-profile")
+                .join(sub)
         }
     }
 
@@ -97,8 +101,8 @@ impl LoginTarget {
     fn matches_domain(&self, domain: &str) -> bool {
         let d = domain.to_ascii_lowercase();
         match self {
-            LoginTarget::YouTubeMusic => d.contains("youtube.com") || d.contains("google.com"),
-            LoginTarget::Spotify => d.contains("spotify.com"),
+            LoginTarget::YouTubeMusic => d == "youtube.com" || d.ends_with(".youtube.com"),
+            LoginTarget::Spotify => d == "spotify.com" || d.ends_with(".spotify.com"),
         }
     }
 
@@ -383,11 +387,71 @@ impl Drop for PopupGuard {
 /// menunggu sampai cookie autentikasi terdeteksi, menyimpannya ke file cookies.txt,
 /// lalu menutup popup sambil mempertahankan sesi browser untuk auto-refresh berikutnya.
 pub fn run_login_popup(target: LoginTarget) -> Result<PathBuf, String> {
+    let profile = target.persistent_profile_dir();
+    open_login_window(target, profile, target.default_cookie_path())
+}
+
+// Only profiles created by MVT may be used for silent renewal. Imported files
+// are never overwritten and are not linked to a different browser account.
+fn session_root() -> PathBuf {
+    crate::app::default_db_path().with_file_name("YouTubeSessions")
+}
+fn managed_profile(path: &Path) -> Option<PathBuf> {
+    let target = LoginTarget::YouTubeMusic;
+    if path == target.default_cookie_path() && target.has_persistent_profile() {
+        return Some(target.persistent_profile_dir());
+    }
+    let dir = path.parent()?;
+    if dir.parent()? != session_root()
+        || !dir.file_name()?.to_str()?.starts_with("session-")
+        || path.file_name()? != "youtube.txt"
+    {
+        return None;
+    }
+    let profile = dir.join("profile");
+    profile.is_dir().then_some(profile)
+}
+pub fn login_youtube() -> Result<PathBuf, String> {
+    let root = session_root();
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let dir = tempfile::Builder::new()
+        .prefix("session-")
+        .tempdir_in(root)
+        .map_err(|e| e.to_string())?;
+    let path = open_login_window(
+        LoginTarget::YouTubeMusic,
+        dir.path().join("profile"),
+        dir.path().join("youtube.txt"),
+    )?;
+    let _ = dir.keep();
+    Ok(path)
+}
+pub fn can_renew(path: &Path) -> bool {
+    managed_profile(path).is_some()
+}
+pub fn renew_youtube(path: &Path) -> Result<tempfile::TempPath, String> {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let profile = managed_profile(path).ok_or("Not an MVT session")?;
+    let mut last = LAST.try_lock().map_err(|_| "Session refresh busy")?;
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) {
+        return Err("Session refresh cooldown".into());
+    }
+    *last = Some(Instant::now());
+    let staged = tempfile::NamedTempFile::new_in(path.parent().ok_or("Session folder missing")?)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    refresh_profile(LoginTarget::YouTubeMusic, profile, staged.to_path_buf())?;
+    Ok(staged)
+}
+fn open_login_window(
+    target: LoginTarget,
+    profile_dir: PathBuf,
+    out_path: PathBuf,
+) -> Result<PathBuf, String> {
     let browser = find_chromium_browser().ok_or_else(|| {
         "Tidak menemukan Microsoft Edge, Chrome, atau Brave di komputer ini.".to_string()
     })?;
     let port = find_free_port()?;
-    let profile_dir = target.persistent_profile_dir();
     let _ = std::fs::create_dir_all(&profile_dir);
 
     let url = target.start_url();
@@ -410,9 +474,7 @@ pub fn run_login_popup(target: LoginTarget) -> Result<PathBuf, String> {
         .spawn()
         .map_err(|e| format!("Gagal membuka jendela login: {}", e))?;
 
-    let mut guard = PopupGuard {
-        child: Some(child),
-    };
+    let mut guard = PopupGuard { child: Some(child) };
 
     // Tunggu sampai endpoint CDP siap.
     // Pada Microsoft Edge, proses launcher awal bisa langsung exit (handoff ke proses window),
@@ -480,7 +542,7 @@ pub fn run_login_popup(target: LoginTarget) -> Result<PathBuf, String> {
                     if let Some(t0) = authenticated_at {
                         if t0.elapsed() >= Duration::from_millis(1500) {
                             let content = format_netscape_cookies(target, cookies);
-                            let out_path = target.default_cookie_path();
+
                             if let Some(parent) = out_path.parent() {
                                 std::fs::create_dir_all(parent)
                                     .map_err(|e| format!("Gagal membuat folder cookies: {}", e))?;
@@ -488,7 +550,8 @@ pub fn run_login_popup(target: LoginTarget) -> Result<PathBuf, String> {
                             std::fs::write(&out_path, content)
                                 .map_err(|e| format!("Gagal menyimpan cookies.txt: {}", e))?;
                             // Minta browser menutup seluruh jendela popup lewat CDP
-                            let _ = ws_send_text(&mut ws, r#"{"id":99999,"method":"Browser.close"}"#);
+                            let _ =
+                                ws_send_text(&mut ws, r#"{"id":99999,"method":"Browser.close"}"#);
                             std::thread::sleep(Duration::from_millis(200));
                             drop(ws);
                             drop(guard);
@@ -530,11 +593,19 @@ pub fn refresh_cookies_headless(target: LoginTarget) -> Result<PathBuf, String> 
     if !target.has_persistent_profile() {
         return Err("Profil login permanen belum ada.".into());
     }
-    let browser = find_chromium_browser().ok_or_else(|| {
-        "Tidak menemukan Microsoft Edge, Chrome, atau Brave di komputer ini.".to_string()
-    })?;
+    refresh_profile(
+        target,
+        target.persistent_profile_dir(),
+        target.default_cookie_path(),
+    )
+}
+fn refresh_profile(
+    target: LoginTarget,
+    profile_dir: PathBuf,
+    out_path: PathBuf,
+) -> Result<PathBuf, String> {
+    let browser = find_chromium_browser().ok_or("Browser unavailable")?;
     let port = find_free_port()?;
-    let profile_dir = target.persistent_profile_dir();
     let url = target.start_url();
 
     let mut cmd = Command::new(&browser);
@@ -590,6 +661,9 @@ pub fn refresh_cookies_headless(target: LoginTarget) -> Result<PathBuf, String> 
     }
 
     let mut ws = ws_stream.ok_or_else(|| "Gagal terhubung ke CDP headless.".to_string())?;
+    if target == LoginTarget::YouTubeMusic {
+        std::thread::sleep(Duration::from_millis(1800));
+    }
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut req_id = 1u64;
 
@@ -607,7 +681,7 @@ pub fn refresh_cookies_headless(target: LoginTarget) -> Result<PathBuf, String> 
                                 if let Some(cookies) = val["result"]["cookies"].as_array() {
                                     if target.is_authenticated(cookies) {
                                         let content = format_netscape_cookies(target, cookies);
-                                        let out_path = target.default_cookie_path();
+
                                         if let Some(parent) = out_path.parent() {
                                             std::fs::create_dir_all(parent).map_err(|e| {
                                                 format!("Gagal membuat folder cookies: {}", e)
@@ -639,4 +713,43 @@ pub fn refresh_cookies_headless(target: LoginTarget) -> Result<PathBuf, String> 
 
     let _ = ws_send_text(&mut ws, r#"{"id":99999,"method":"Browser.close"}"#);
     Err("Sesi profil permanen sudah kedaluwarsa, silakan login ulang lewat popup.".into())
+}
+
+pub fn accept_renewal<T>(
+    candidate: tempfile::TempPath,
+    path: &Path,
+    validation: Result<T, String>,
+) -> Result<T, String> {
+    let data = validation?;
+    candidate.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(data)
+}
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    #[test]
+    fn validate_before_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("manual.txt");
+        assert!(!can_renew(&old));
+        std::fs::write(&old, "original").unwrap();
+        let stage = || {
+            let p = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            std::fs::write(&p, "refreshed").unwrap();
+            p
+        };
+        assert!(accept_renewal::<()>(stage(), &old, Err("denied".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "original");
+        accept_renewal(stage(), &old, Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "refreshed");
+    }
+    #[test]
+    fn scope() {
+        let yt = LoginTarget::YouTubeMusic;
+        assert!(yt.matches_domain(".youtube.com"));
+        assert!(!yt.matches_domain("notyoutube.com"));
+        assert!(!yt.matches_domain("youtube.com.invalid"));
+    }
 }

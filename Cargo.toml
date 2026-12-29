@@ -1,6 +1,6 @@
 [package]
 name = "mvt-music-station"
-version = "4.0.7"
+version = "4.1.0"
 edition = "2021"
 description = "MVT Music Station — Pemutar musik desktop Native Rust + GPUI (tanpa WebView2, hemat RAM/GPU/CPU)"
 
@@ -23,10 +23,17 @@ regex = "1"
 base64 = "0.22"
 sha1 = "0.10"
 urlencoding = "2.1"
+tempfile = "3"
+deunicode = "1.6"
+sha2 = "0.11"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 kakasi = "0.1.0"
 
 # Native Rust audio engine (M4A/AAC, MP3, FLAC, Vorbis, WAV via cpal + symphonia)
 rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 
 [profile.release]
 opt-level = 3

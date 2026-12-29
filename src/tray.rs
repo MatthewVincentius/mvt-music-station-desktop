@@ -1,5 +1,46 @@
 #[cfg(target_os = "windows")]
+pub use imp::claim_instance;
+
+#[cfg(windows)]
 mod imp {
+    const TRAY_CLASS: &str = "MVTMusicStationTrayClass";
+    const WM_REOPEN: u32 = WM_APP + 43;
+
+    // Keep the mutex alive until main returns, including while hidden in the tray.
+    pub fn claim_instance() -> Option<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        let name = to_wide(r"Local\MVTMusicStation.Instance");
+        unsafe {
+            let handle = CreateMutexW(null(), 0, name.as_ptr());
+            if handle.is_null() {
+                let err = std::io::Error::last_os_error();
+                crate::logger::log_error("APP", &err.to_string());
+                return None;
+            }
+            let exists = GetLastError() == 183; // ERROR_ALREADY_EXISTS
+            let guard = OwnedHandle::from_raw_handle(handle);
+            if !exists {
+                return Some(guard);
+            }
+            drop(guard);
+            // The first launch may still be initializing GPUI and its tray.
+            let class = to_wide(TRAY_CLASS);
+            for _ in 0..100 {
+                let hwnd = FindWindowW(class.as_ptr(), class.as_ptr());
+                if hwnd != 0 {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    AllowSetForegroundWindow(pid);
+                    if PostMessageW(hwnd, WM_REOPEN, 0, 0) != 0 {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None
+        }
+    }
+
     use crate::audio::{AudioEngine, SPECTRUM_BANDS};
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -165,6 +206,8 @@ mod imp {
 
     #[link(name = "user32")]
     extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+        fn AllowSetForegroundWindow(pid: u32) -> i32;
         fn RegisterClassW(lp_wnd_class: *const WNDCLASSW) -> u16;
         fn CreateWindowExW(
             dw_ex_style: u32,
@@ -269,6 +312,8 @@ mod imp {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn CreateMutexW(attrs: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
         fn GetCurrentProcessId() -> u32;
     }
@@ -651,6 +696,10 @@ mod imp {
         l_param: isize,
     ) -> isize {
         match msg {
+            WM_REOPEN => {
+                restore_main_window();
+                0
+            }
             WM_TRAYICON => {
                 let ev = (l_param & 0xFFFF) as u32;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -701,6 +750,7 @@ mod imp {
                 0
             }
             WM_TIMER => {
+                if !crate::app::UI_VISIBLE.load(Ordering::Relaxed) {return 0;}
                 static TICK: AtomicU64 = AtomicU64::new(0);
                 let tick = TICK.fetch_add(1, Ordering::Relaxed);
                 if let Some(st) = TRAY_STATE.get() {
@@ -754,7 +804,7 @@ mod imp {
 
         std::thread::spawn(|| unsafe {
             let hinst = GetModuleHandleW(null());
-            let class_name = to_wide("MVTMusicStationTrayClass");
+            let class_name = to_wide(TRAY_CLASS);
             let wc = WNDCLASSW {
                 style: 0,
                 lpfn_wnd_proc: Some(tray_wndproc),

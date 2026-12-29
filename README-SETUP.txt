@@ -1,19 +1,25 @@
-Cara bikin file MVT-Music-Station-3.0.0-Setup.exe (Native Rust + GPUI, ala Discord):
+MVT Music Station Desktop | Build dari source
 
-1. Ekstrak seluruh isi zip ini ke dalam folder:
-   D:\MVT Music Station Rust\
-   (sehingga folder "installer" dan file "build-setup.bat" sejajar dengan Cargo.toml)
+Windows x64
+1. Siapkan Rust stable MSVC, Visual Studio Build Tools dengan C++, Windows SDK, dan PowerShell.
+2. Dari root repositori, letakkan yt-dlp.exe dan ffmpeg.exe di folder bin.
+   https://github.com/yt-dlp/yt-dlp/releases
+   https://ffmpeg.org/download.html
+3. Jalankan cargo test --locked untuk tes unit.
+4. Jalankan .\build-setup.bat dari root repositori.
 
-2. Jalankan "build-setup.bat" (double-click atau lewat Command Prompt).
-   Script otomatis:
-   - Build mvt-music-station.exe (release)
-   - Bungkus exe + folder assets\ + bin\ menjadi installer\payload.zip
-   - Compile installer native GPUI (installer\Cargo.toml)
-   - Menghasilkan: MVT-Music-Station-3.0.0-Setup.exe
+Hasil build
+  target\release\mvt-music-station.exe
+  MVT-Music-Station-<versi>-Setup.exe
 
-3. Saat MVT-Music-Station-3.0.0-Setup.exe dijalankan:
-   - Muncul splash installer gelap ala Discord (tanpa wizard Next-Next dan tanpa UAC Admin)
-   - Mengekstrak ke %LOCALAPPDATA%\MVTMusicStation\app-3.0.0\
-   - Membuat shortcut Desktop & Start Menu otomatis
-   - Mendaftarkan uninstaller di Windows Installed Apps
-   - Langsung membuka MVT Music Station setelah selesai!
+Installer menyertakan assets dan bin. Untuk membangun aplikasi tanpa installer,
+jalankan cargo build --release --locked. Pastikan FFmpeg dan yt-dlp tersedia
+saat menjalankan aplikasi.
+
+Linux x86_64
+Lihat .github/workflows/build-linux.yml untuk daftar dependensi Ubuntu,
+langkah pengemasan AppImage, dan pembuatan arsip tar.gz.
+
+Publikasi
+Simpan catatan rilis di docs/releases/<versi>.md dengan versi yang sesuai
+dengan Cargo.toml. Periksa versi installer dan nama paket di build-setup.bat.
