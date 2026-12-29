@@ -8249,7 +8249,7 @@ impl MvtApp {
                             }),
                     )
                     .when_some(cur.clone(), |el, _| {
-                        let tick = self.anim_tick as f32;
+                        let t_sec = self.splash_start.elapsed().as_secs_f32();
                         let active = self.is_playing && !self.is_loading_audio;
                         let pal_mini = crate::theme::palette_by_id(&self.theme_id);
                         let bar_colors = pal_mini
@@ -8265,9 +8265,9 @@ impl MvtApp {
                                 .gap(px(2.5))
                                 .children((0..5).map(|i| {
                                     let h = if active {
-                                        let phase = tick * 0.55 + i as f32 * 1.15;
+                                        let phase = t_sec * 4.5 + i as f32 * 1.15;
                                         let wave = (phase.sin() * 0.5 + 0.5)
-                                            * (0.65 + 0.35 * (tick * 0.27 + i as f32 * 0.8).cos());
+                                            * (0.65 + 0.35 * (t_sec * 2.2 + i as f32 * 0.8).cos());
                                         5.0 + wave * 15.0
                                     } else {
                                         4.0 + (i % 2) as f32 * 2.0
