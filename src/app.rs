@@ -2918,7 +2918,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v4.0.5")),
+                            .child(div().text_color(t.text_muted).child("v4.0.6")),
                     ),
             )
     }
@@ -2953,7 +2953,8 @@ impl MvtApp {
 
         let pal_tb = crate::theme::palette_by_id(&self.theme_id);
         div()
-            .h(px(72.0))
+            .w_full()
+            .h(px(68.0))
             .flex_shrink_0()
             .px_6()
             .pt_2()
@@ -9768,8 +9769,8 @@ impl Render for MvtApp {
             .h(px(34.0))
             .flex_shrink_0()
             .w_full()
-            .px_3()
-            .bg(t.bg_topbar)
+            .px_4()
+            .bg(rgba(0x00000000))
             .flex()
             .items_center()
             .justify_between()
@@ -9896,13 +9897,13 @@ impl Render for MvtApp {
                     .child(self.render_sidebar(t, cx))
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
                             .overflow_hidden()
                             .flex()
                             .flex_col()
-                            .child(self.render_topbar(t, window, cx))
                             .child(
                                 div()
                                     .flex_1()
@@ -9920,7 +9921,8 @@ impl Render for MvtApp {
                                             .flex_col()
                                             .gap_3()
                                             .px_7()
-                                            .py_4()
+                                            .pt(px(76.0))
+                                            .pb_4()
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -9974,7 +9976,7 @@ impl Render for MvtApp {
                                                 },
                                             ))
                                             .px_6()
-                                            .pt_2()
+                                            .pt(px(74.0))
                                             .pb_5()
                                             .flex()
                                             .flex_col()
@@ -9983,11 +9985,35 @@ impl Render for MvtApp {
                                             .into_any_element()
                                     })
                                     .when(self.queue_open && !is_now_playing, |el| {
-                                        el.child(self.render_queue_drawer(t, cx))
+                                        el.child(
+                                            div()
+                                                .h_full()
+                                                .pt(px(66.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .child(self.render_queue_drawer(t, cx)),
+                                        )
                                     })
                                     .when(!self.queue_open && !is_now_playing, |el| {
-                                        el.child(self.render_spatial_now_playing_panel(t, cx))
+                                        el.child(
+                                            div()
+                                                .h_full()
+                                                .pt(px(66.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .child(
+                                                    self.render_spatial_now_playing_panel(t, cx),
+                                                ),
+                                        )
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .child(self.render_topbar(t, window, cx)),
                             ),
                     ),
             )
