@@ -391,49 +391,105 @@ impl Theme {
     }
 
     pub fn normal_with_palette(p: ThemePalette) -> Self {
-        // iOS Liquid Glass: permukaan transparan berlapis dengan rim specular putih lembut
-        Self {
-            bg_root: tint_dark(p.c2, 0x05060c, 0.08, 0xff),
-            bg_sidebar: tint_dark(p.c2, 0x101320, 0.14, 0x8f),
-            bg_topbar: tint_dark(p.c2, 0x101320, 0.10, 0x80),
-            bg_player: tint_dark(p.c1, 0x101320, 0.12, 0x9c),
-            bg_card: rgba(0xffffff12),
-            bg_card_hover: rgba(0xffffff22),
-            bg_surface: tint_dark(p.c2, 0x141726, 0.10, 0x88),
-            border: rgba(0xffffff26),
-            border_strong: rgba(0xffffff38),
-            text: rgba(0xf8f9fcff),
-            text_muted: rgba(0xcbd5e1dd),
-            text_dim: rgba(0x94a3b8b8),
-            accent_rose: rgb_with_alpha(p.c1, 0xff),
-            accent_rose_soft: rgb_with_alpha(p.c1, 0x2e),
-            accent_amber: rgb_with_alpha(p.c2, 0xff),
-            accent_teal: rgb_with_alpha(p.c3, 0xff),
-            accent_teal_soft: rgb_with_alpha(p.c3, 0x2b),
-            accent_cyan: rgb_with_alpha(p.c3, 0xff),
-        }
+        Self::normal_with_palette_mode(p, true)
     }
 
     pub fn lite_with_palette(p: ThemePalette) -> Self {
-        Self {
-            bg_root: rgba(0x090912ff),
-            bg_sidebar: tint_dark(p.c2, 0x090912, 0.14, 0xff),
-            bg_topbar: tint_dark(p.c2, 0x090912, 0.10, 0xff),
-            bg_player: tint_dark(p.c1, 0x090912, 0.12, 0xff),
-            bg_card: rgba(0x171624cc),
-            bg_card_hover: rgb_with_alpha(p.c2, 0x28),
-            bg_surface: tint_dark(p.c2, 0x12111e, 0.10, 0xff),
-            border: rgba(0x2b2740ff),
-            border_strong: rgb_with_alpha(p.c2, 0x55),
-            text: rgba(0xf4f4f8ff),
-            text_muted: rgba(0xa5a3b8ff),
-            text_dim: rgba(0x716e87ff),
-            accent_rose: rgb_with_alpha(p.c1, 0xff),
-            accent_rose_soft: rgb_with_alpha(p.c1, 0x20),
-            accent_amber: rgb_with_alpha(p.c2, 0xff),
-            accent_teal: rgb_with_alpha(p.c3, 0xff),
-            accent_teal_soft: rgb_with_alpha(p.c3, 0x1a),
-            accent_cyan: rgb_with_alpha(p.c3, 0xff),
+        Self::lite_with_palette_mode(p, true)
+    }
+
+    pub fn normal_with_palette_mode(p: ThemePalette, dark_mode: bool) -> Self {
+        if dark_mode {
+            // Adaptive OLED Bento (Dark Mode): true black #000000 OLED canvas
+            // dengan kartu Bento gelap pekat dan border neon tipis adaptif sesuai tema.
+            Self {
+                bg_root: rgba(0x000000ff),
+                bg_sidebar: rgba(0x06060bff),
+                bg_topbar: rgba(0x00000000),
+                bg_player: rgba(0x0a0a12f5),
+                bg_card: rgba(0x0f0f18e6),
+                bg_card_hover: tint_dark(p.c1, 0x161624, 0.22, 0xf2),
+                bg_surface: rgba(0x0a0a12eb),
+                border: rgba(0xffffff1a),
+                border_strong: rgb_with_alpha(p.c2, 0x77),
+                text: rgba(0xf8f9fcff),
+                text_muted: rgba(0xcbd5e1e6),
+                text_dim: rgba(0x94a3b8c8),
+                accent_rose: rgb_with_alpha(p.c1, 0xff),
+                accent_rose_soft: rgb_with_alpha(p.c1, 0x2e),
+                accent_amber: rgb_with_alpha(p.c2, 0xff),
+                accent_teal: rgb_with_alpha(p.c3, 0xff),
+                accent_teal_soft: rgb_with_alpha(p.c3, 0x2b),
+                accent_cyan: rgb_with_alpha(p.c3, 0xff),
+            }
+        } else {
+            // Mode Terang / Klasik: nuansa Liquid Glass berwarna lembut seperti versi sebelumnya
+            Self {
+                bg_root: tint_dark(p.c2, 0x0b0e1a, 0.14, 0xff),
+                bg_sidebar: tint_dark(p.c2, 0x14182b, 0.18, 0x99),
+                bg_topbar: rgba(0x00000000),
+                bg_player: tint_dark(p.c1, 0x14182b, 0.16, 0xa8),
+                bg_card: rgba(0xffffff18),
+                bg_card_hover: rgba(0xffffff28),
+                bg_surface: tint_dark(p.c2, 0x181c30, 0.14, 0x96),
+                border: rgba(0xffffff2c),
+                border_strong: rgba(0xffffff42),
+                text: rgba(0xf8f9fcff),
+                text_muted: rgba(0xdbe2efe6),
+                text_dim: rgba(0xa5b1c6c8),
+                accent_rose: rgb_with_alpha(p.c1, 0xff),
+                accent_rose_soft: rgb_with_alpha(p.c1, 0x34),
+                accent_amber: rgb_with_alpha(p.c2, 0xff),
+                accent_teal: rgb_with_alpha(p.c3, 0xff),
+                accent_teal_soft: rgb_with_alpha(p.c3, 0x30),
+                accent_cyan: rgb_with_alpha(p.c3, 0xff),
+            }
+        }
+    }
+
+    pub fn lite_with_palette_mode(p: ThemePalette, dark_mode: bool) -> Self {
+        if dark_mode {
+            Self {
+                bg_root: rgba(0x000000ff),
+                bg_sidebar: rgba(0x06060bff),
+                bg_topbar: rgba(0x00000000),
+                bg_player: rgba(0x090910ff),
+                bg_card: rgba(0x0f0f18ff),
+                bg_card_hover: tint_dark(p.c1, 0x161624, 0.18, 0xff),
+                bg_surface: rgba(0x0a0a12ff),
+                border: rgba(0x26263aff),
+                border_strong: rgb_with_alpha(p.c2, 0x66),
+                text: rgba(0xf4f4f8ff),
+                text_muted: rgba(0xa5a3b8ff),
+                text_dim: rgba(0x716e87ff),
+                accent_rose: rgb_with_alpha(p.c1, 0xff),
+                accent_rose_soft: rgb_with_alpha(p.c1, 0x20),
+                accent_amber: rgb_with_alpha(p.c2, 0xff),
+                accent_teal: rgb_with_alpha(p.c3, 0xff),
+                accent_teal_soft: rgb_with_alpha(p.c3, 0x1a),
+                accent_cyan: rgb_with_alpha(p.c3, 0xff),
+            }
+        } else {
+            Self {
+                bg_root: tint_dark(p.c2, 0x0e1020, 0.14, 0xff),
+                bg_sidebar: tint_dark(p.c2, 0x121526, 0.18, 0xff),
+                bg_topbar: rgba(0x00000000),
+                bg_player: tint_dark(p.c1, 0x141728, 0.16, 0xff),
+                bg_card: tint_dark(p.c2, 0x1a1e32, 0.12, 0xff),
+                bg_card_hover: tint_dark(p.c1, 0x242840, 0.20, 0xff),
+                bg_surface: tint_dark(p.c2, 0x161a2c, 0.12, 0xff),
+                border: rgba(0xffffff22),
+                border_strong: rgba(0xffffff38),
+                text: rgba(0xf4f4f8ff),
+                text_muted: rgba(0xcbd5e1ff),
+                text_dim: rgba(0x94a3b8ff),
+                accent_rose: rgb_with_alpha(p.c1, 0xff),
+                accent_rose_soft: rgb_with_alpha(p.c1, 0x2a),
+                accent_amber: rgb_with_alpha(p.c2, 0xff),
+                accent_teal: rgb_with_alpha(p.c3, 0xff),
+                accent_teal_soft: rgb_with_alpha(p.c3, 0x24),
+                accent_cyan: rgb_with_alpha(p.c3, 0xff),
+            }
         }
     }
 }

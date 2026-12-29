@@ -372,6 +372,10 @@ pub struct MvtApp {
     queue_drag_over: Option<usize>,
     np_queue_scroll: ScrollHandle,
     side_queue_scroll: ScrollHandle,
+    main_scroll: ScrollHandle,
+    main_scroll_current_y: f32,
+    main_scroll_target_y: f32,
+    main_scroll_active: bool,
     needs_queue_scroll: bool,
     was_side_queue_visible: bool,
     was_np_queue_visible: bool,
@@ -408,6 +412,7 @@ pub struct MvtApp {
     splash_start: std::time::Instant,
     splash_done: bool,
     theme_id: String,
+    dark_mode: bool,
     zoom_level: f32,
     lang: String,
     audio_output_device: String,
@@ -435,6 +440,8 @@ impl MvtApp {
         } else {
             saved_theme.trim().to_string()
         };
+        let saved_dark = db::get_setting(&conn, "DARK_MODE");
+        let dark_mode = !matches!(saved_dark.trim(), "0" | "false" | "off");
         let zoom_level = db::get_setting(&conn, "ZOOM_LEVEL")
             .trim()
             .parse::<f32>()
@@ -567,6 +574,10 @@ impl MvtApp {
             queue_drag_over: None,
             np_queue_scroll: ScrollHandle::new(),
             side_queue_scroll: ScrollHandle::new(),
+            main_scroll: ScrollHandle::new(),
+            main_scroll_current_y: 0.0,
+            main_scroll_target_y: 0.0,
+            main_scroll_active: false,
             needs_queue_scroll: last_queue_index.is_some(),
             was_side_queue_visible: false,
             was_np_queue_visible: false,
@@ -601,6 +612,7 @@ impl MvtApp {
             splash_start: std::time::Instant::now(),
             splash_done: false,
             theme_id,
+            dark_mode,
             zoom_level,
             lang,
             audio_output_device,
@@ -689,6 +701,7 @@ impl MvtApp {
                     self.nav_history.remove(0);
                 }
             }
+            self.main_scroll_active = false;
             self.active_view = target;
         }
     }
@@ -696,13 +709,22 @@ impl MvtApp {
     fn go_back(&mut self) {
         while let Some(prev) = self.nav_history.pop() {
             if prev != self.active_view {
+                self.main_scroll_active = false;
                 self.active_view = prev;
+                self.prev_view = self
+                    .nav_history
+                    .last()
+                    .cloned()
+                    .unwrap_or(ActiveView::Home);
                 return;
             }
         }
         if self.prev_view != self.active_view {
+            self.main_scroll_active = false;
             self.active_view = self.prev_view.clone();
+            self.prev_view = ActiveView::Home;
         } else {
+            self.main_scroll_active = false;
             self.active_view = ActiveView::Home;
         }
     }
@@ -764,8 +786,22 @@ impl MvtApp {
                             }
                             return;
                         }
+                        let mut scroll_dirty = false;
+                        if app.main_scroll_active {
+                            let diff = app.main_scroll_target_y - app.main_scroll_current_y;
+                            if diff.abs() < 0.25 {
+                                app.main_scroll_current_y = app.main_scroll_target_y;
+                                app.main_scroll_active = false;
+                            } else {
+                                app.main_scroll_current_y += diff * 0.095;
+                            }
+                            app.main_scroll
+                                .set_offset(point(px(0.0), px(app.main_scroll_current_y)));
+                            scroll_dirty = true;
+                        }
                         let anim_dirty = live_active
-                            && (app.is_playing
+                            && (scroll_dirty
+                                || app.is_playing
                                 || app.is_loading_audio
                                 || app.home_loading
                                 || app.active_view == ActiveView::Home);
@@ -2517,10 +2553,15 @@ impl MvtApp {
                 .child(label)
         };
 
+        let pal_sb = crate::theme::palette_by_id(&self.theme_id);
+        let bloom_sb = crate::theme::rgb_with_alpha(pal_sb.c2, 0x22);
         div()
-            .w(px(240.0))
+            .w(px(236.0))
             .flex_shrink_0()
-            .h_full()
+            .my_3()
+            .ml_3()
+            .rounded_3xl()
+            .overflow_hidden()
             .bg(if self.lite_mode {
                 linear_gradient(
                     180.0,
@@ -2530,12 +2571,19 @@ impl MvtApp {
             } else {
                 linear_gradient(
                     180.0,
-                    linear_color_stop(crate::theme::tint_dark(crate::theme::palette_by_id(&self.theme_id).c2, 0x0b0b18, 0.22, 0xeb), 0.0),
+                    linear_color_stop(crate::theme::tint_dark(pal_sb.c2, 0x0b0b18, 0.22, 0xeb), 0.0),
                     linear_color_stop(t.bg_sidebar, 0.55),
                 )
             })
-            .border_r_1()
-            .border_color(t.border)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow(vec![BoxShadow {
+                color: bloom_sb.into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            }])
             .flex()
             .flex_col()
             .child(
@@ -2833,7 +2881,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v3.11.0")),
+                            .child(div().text_color(t.text_muted).child("v4.0.4")),
                     ),
             )
     }
@@ -2866,36 +2914,63 @@ impl MvtApp {
             self.search_query.clone()
         };
 
+        let pal_tb = crate::theme::palette_by_id(&self.theme_id);
         div()
-            .h(px(64.0))
+            .h(px(72.0))
             .flex_shrink_0()
             .px_6()
-            .bg(t.bg_topbar)
-            .border_b_1()
-            .border_color(t.border)
+            .pt_2()
             .flex()
             .items_center()
             .justify_between()
-            .gap_4()
+            .gap_5()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        img(self.logo_path.clone())
+                            .h(px(48.0))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
             .child(
                 div()
                     .id("search-box")
                     .flex_1()
-                    .max_w(px(520.0))
-                    .h(px(38.0))
-                    .px_3p5()
-                    .rounded_xl()
+                    .max_w(px(480.0))
+                    .h(px(40.0))
+                    .px_4()
+                    .rounded_full()
                     .bg(if is_focused {
-                        rgba(0x1f1930ff)
+                        if self.dark_mode {
+                            rgba(0x141424f2)
+                        } else {
+                            rgba(0x1f1930f2)
+                        }
+                    } else if self.dark_mode {
+                        rgba(0x0c0c16e0)
                     } else {
-                        t.bg_card
+                        rgba(0x181c30cc)
                     })
                     .border_1()
                     .border_color(if is_focused {
                         t.accent_rose
                     } else {
-                        t.border_strong
+                        crate::theme::rgb_with_alpha(pal_tb.c3, 0x66)
                     })
+                    .shadow(vec![BoxShadow {
+                        color: crate::theme::rgb_with_alpha(
+                            if is_focused { pal_tb.c1 } else { pal_tb.c3 },
+                            if is_focused { 0x38 } else { 0x1c },
+                        )
+                        .into(),
+                        offset: point(px(0.0), px(4.0)),
+                        blur_radius: px(20.0),
+                        spread_radius: px(-2.0),
+                        inset: false,
+                    }])
                     .when(is_focused, |el| {
                         el.shadow(vec![BoxShadow {
                             color: rgba(0xf0309840).into(),
@@ -3077,8 +3152,11 @@ impl MvtApp {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
+                    .justify_end()
                     .gap_2()
                     .child(
                         div()
@@ -3602,8 +3680,7 @@ impl MvtApp {
                                             if let Some((it, all)) = &shelf_src_thumb {
                                                 this.open_shelf_item(it, all);
                                             } else {
-                                                this.prev_view = ActiveView::Home;
-                                                this.active_view = ActiveView::NowPlaying;
+                                                this.navigate_to(ActiveView::NowPlaying);
                                             }
                                             cx.notify();
                                         }))
@@ -3657,25 +3734,63 @@ impl MvtApp {
                                                     .child(badge),
                                             ),
                                         )
-                                        .child(
+                                        .child({
+                                            let title_len = title.chars().count();
+                                            let is_long = title_len > 38;
+                                            let scroll_offset = if is_long && !self.lite_mode {
+                                                // Smooth 60 FPS rolling marquee: jeda sejenak di awal, lalu geser mulus ke kiri
+                                                let cycle = 10.0_f32;
+                                                let t_m = (self.splash_start.elapsed().as_secs_f32())
+                                                    .rem_euclid(cycle);
+                                                let travel = ((title_len.saturating_sub(34) as f32) * 14.0)
+                                                    .clamp(80.0, 560.0);
+                                                if t_m < 1.8 {
+                                                    0.0
+                                                } else if t_m < 7.8 {
+                                                    let p = (t_m - 1.8) / 6.0;
+                                                    let eased = 0.5 - 0.5 * (p * std::f32::consts::PI).cos();
+                                                    -travel * eased
+                                                } else if t_m < 9.2 {
+                                                    -travel
+                                                } else {
+                                                    let p = (t_m - 9.2) / 0.8;
+                                                    -travel * (1.0 - p)
+                                                }
+                                            } else {
+                                                0.0
+                                            };
                                             div()
-                                                .id("hero-title")
-                                                .cursor_pointer()
-                                                .text_2xl()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(t.text)
-                                                .hover(|s| s.text_color(rgba(0xfecdd3ff)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some((it, all)) = &shelf_src_title {
-                                                        this.open_shelf_item(it, all);
-                                                    } else {
-                                                        this.prev_view = ActiveView::Home;
-                                                        this.active_view = ActiveView::NowPlaying;
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(title),
-                                        )
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id("hero-title")
+                                                        .ml(px(scroll_offset))
+                                                        .flex_shrink_0()
+                                                        .cursor_pointer()
+                                                        .whitespace_nowrap()
+                                                        .text_2xl()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(t.text)
+                                                        .hover(|s| s.text_color(rgba(0xfecdd3ff)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some((it, all)) =
+                                                                    &shelf_src_title
+                                                                {
+                                                                    this.open_shelf_item(it, all);
+                                                                } else {
+                                                                    this.navigate_to(ActiveView::NowPlaying);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(title),
+                                                )
+                                        })
                                         .child(
                                             div()
                                                 .text_sm()
@@ -3764,9 +3879,7 @@ impl MvtApp {
                                                         .text_color(t.text)
                                                         .hover(|s| s.bg(rgba(0xffffff1f)))
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.prev_view = ActiveView::Home;
-                                                            this.active_view =
-                                                                ActiveView::NowPlaying;
+                                                            this.navigate_to(ActiveView::NowPlaying);
                                                             cx.notify();
                                                         }))
                                                         .child(icon(
@@ -3989,8 +4102,28 @@ impl MvtApp {
                         }
                     }
 
+                    let pal_sh = crate::theme::palette_by_id(&self.theme_id);
+                    let bento_accent = match s_idx % 3 {
+                        0 => pal_sh.c1,
+                        1 => pal_sh.c3,
+                        _ => pal_sh.c2,
+                    };
+                    let bento_border = crate::theme::rgb_with_alpha(bento_accent, 0x77);
+                    let bento_glow = crate::theme::rgb_with_alpha(bento_accent, 0x22);
                     container = container.child(
                         div()
+                            .p_4()
+                            .rounded_3xl()
+                            .bg(t.bg_surface)
+                            .border_1()
+                            .border_color(bento_border)
+                            .shadow(vec![BoxShadow {
+                                color: bento_glow.into(),
+                                offset: point(px(0.0), px(2.0)),
+                                blur_radius: px(20.0),
+                                spread_radius: px(-6.0),
+                                inset: false,
+                            }])
                             .flex()
                             .flex_col()
                             .gap_3p5()
@@ -4015,11 +4148,11 @@ impl MvtApp {
                                                     .bg(linear_gradient(
                                                         180.0,
                                                         linear_color_stop(
-                                                            rgba(0xf03098ff),
+                                                            crate::theme::rgb_with_alpha(bento_accent, 0xff),
                                                             0.0,
                                                         ),
                                                         linear_color_stop(
-                                                            rgba(0x30c0e0ff),
+                                                            crate::theme::rgb_with_alpha(pal_sh.c2, 0xff),
                                                             1.0,
                                                         ),
                                                     )),
@@ -4778,6 +4911,136 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.accent_amber)
                             .child(self.tr("Dibatasi Spotify", "Read-Only")),
+                    ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded_2xl()
+                    .bg(t.bg_surface)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child(self.tr(
+                                        "Mode Tampilan (Dark / Light)",
+                                        "Display Mode (Dark / Light)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child(self.tr(
+                                        "Dark Mode memakai latar hitam OLED #000000; Light Mode mengembalikan nuansa kaca berwarna seperti versi sebelumnya.",
+                                        "Dark Mode uses a pure black OLED #000000 background; Light Mode brings back the tinted glass look from previous versions.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("set-mode-dark")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(if self.dark_mode {
+                                        t.accent_rose
+                                    } else {
+                                        t.border
+                                    })
+                                    .bg(if self.dark_mode {
+                                        t.accent_rose_soft
+                                    } else {
+                                        t.bg_card
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if self.dark_mode {
+                                        t.text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dark_mode = true;
+                                        if let Ok(conn) = db::init_db(&default_db_path()) {
+                                            let _ = db::set_setting(&conn, "DARK_MODE", "1");
+                                        }
+                                        this.set_toast(
+                                            this.tr(
+                                                "Dark Mode (OLED) aktif.",
+                                                "Dark Mode (OLED) enabled.",
+                                            ),
+                                            false,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Dark (OLED)", "Dark (OLED)")),
+                            )
+                            .child(
+                                div()
+                                    .id("set-mode-light")
+                                    .cursor_pointer()
+                                    .px_3p5()
+                                    .py_2()
+                                    .rounded_xl()
+                                    .border_1()
+                                    .border_color(if !self.dark_mode {
+                                        t.accent_teal
+                                    } else {
+                                        t.border
+                                    })
+                                    .bg(if !self.dark_mode {
+                                        t.accent_teal_soft
+                                    } else {
+                                        t.bg_card
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if !self.dark_mode {
+                                        t.text
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .hover(|s| s.bg(t.bg_card_hover).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dark_mode = false;
+                                        if let Ok(conn) = db::init_db(&default_db_path()) {
+                                            let _ = db::set_setting(&conn, "DARK_MODE", "0");
+                                        }
+                                        this.set_toast(
+                                            this.tr(
+                                                "Light Mode (Klasik) aktif.",
+                                                "Light Mode (Classic) enabled.",
+                                            ),
+                                            false,
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Light (Klasik)", "Light (Classic)")),
+                            ),
                     ),
             )
             .child({
@@ -7410,17 +7673,29 @@ impl MvtApp {
     }
 
     fn render_queue_drawer(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = crate::theme::palette_by_id(&self.theme_id);
+        let bloom_a = crate::theme::rgb_with_alpha(pal.c2, 0x26);
         div()
-            .w(px(300.0))
-            .h_full()
+            .w(px(296.0))
             .flex_shrink_0()
-            .border_l_1()
-            .border_color(rgba(0xffffff16))
+            .my_3()
+            .mr_3()
+            .rounded_3xl()
+            .overflow_hidden()
+            .border_1()
+            .border_color(t.border_strong)
             .bg(if self.lite_mode {
                 t.bg_sidebar
             } else {
-                rgba(0x0b0b18e8)
+                t.bg_surface
             })
+            .shadow(vec![BoxShadow {
+                color: bloom_a.into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            }])
             .flex()
             .flex_col()
             .p_4()
@@ -7747,12 +8022,15 @@ impl MvtApp {
             .unwrap_or(false);
 
         div()
-            .h(px(84.0))
+            .h(px(78.0))
             .flex_shrink_0()
+            .mx_3()
+            .mb_2()
             .px_5()
+            .rounded_2xl()
             .bg(t.bg_player)
-            .border_t_1()
-            .border_color(t.border)
+            .border_1()
+            .border_color(t.border_strong)
             .flex()
             .items_center()
             .justify_between()
@@ -8328,6 +8606,444 @@ impl MvtApp {
                     ),
             )
     }
+    fn render_spatial_now_playing_panel(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = crate::theme::palette_by_id(&self.theme_id);
+        let cur = self.current_track().cloned();
+        let fallback_spot = if cur.is_none() {
+            self.home_data.as_ref().and_then(|hd| {
+                hd.shelves.first().and_then(|s| {
+                    s.items
+                        .iter()
+                        .find(|it| it.kind == "track" && it.video_id.is_some())
+                        .map(|it| (it.title.clone(), it.subtitle.clone(), it.thumbnail.clone()))
+                })
+            })
+        } else {
+            None
+        };
+        let (title, artist, thumb_url) = if let Some(c) = &cur {
+            (c.title.clone(), c.artist.clone(), c.thumbnail.clone())
+        } else if let Some(sp) = fallback_spot {
+            sp
+        } else {
+            (
+                self.tr("Belum ada lagu", "No track playing").to_string(),
+                self.tr("Pilih lagu dari Bento Grid", "Pick a song from the Bento Grid").to_string(),
+                String::new(),
+            )
+        };
+        let thumb_path = if !thumb_url.is_empty() {
+            self.thumbs.get_or_fetch(&thumb_url, self.thumb_cb())
+        } else {
+            None
+        };
+        let is_liked = cur
+            .as_ref()
+            .map(|c| self.liked_keys.contains(&c.track_key))
+            .unwrap_or(false);
+        let is_playing_now = self.is_playing && cur.is_some();
+        let spec = self.audio.spectrum(is_playing_now);
+        let bar_count = 28usize;
+
+        // Ambil seluruh baris lirik untuk panel Lyrics interaktif (read-only, klik baris untuk seek)
+        let mut lyric_active_idx: Option<usize> = None;
+        let mut lyric_synced = false;
+        let mut lyric_lines: Vec<(usize, Option<f64>, String)> = Vec::new();
+        if let Some(ld) = &self.lyrics_data {
+            lyric_synced = ld.synced;
+            if !ld.lines.is_empty() {
+                if ld.synced {
+                    let mut idx = 0usize;
+                    for (i, line) in ld.lines.iter().enumerate() {
+                        if let Some(ts) = line.time_sec {
+                            if ts <= self.current_sec + 0.25 {
+                                idx = i;
+                            }
+                        }
+                    }
+                    lyric_active_idx = Some(idx);
+                }
+                lyric_lines = ld
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, line)| (i, line.time_sec, line.text.clone()))
+                    .collect();
+            }
+        }
+
+        let border_glow = crate::theme::rgb_with_alpha(pal.c1, 0x80);
+        let bloom_a = crate::theme::rgb_with_alpha(pal.c1, 0x2a);
+        let bloom_b = crate::theme::rgb_with_alpha(pal.c3, 0x22);
+
+        div()
+            .w(px(296.0))
+            .flex_shrink_0()
+            .my_3()
+            .mr_3()
+            .p_4()
+            .rounded_3xl()
+            .overflow_hidden()
+            .bg(linear_gradient(
+                155.0,
+                linear_color_stop(crate::theme::tint_dark(pal.c1, 0x101324, 0.22, 0xf2), 0.0),
+                linear_color_stop(crate::theme::tint_dark(pal.c3, 0x0b0e1c, 0.16, 0xf5), 1.0),
+            ))
+            .border_1()
+            .border_color(border_glow)
+            .shadow(vec![BoxShadow {
+                color: bloom_a.into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(if is_playing_now { t.accent_rose } else { t.accent_teal }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(t.text)
+                                            .child("Spatial Now Playing"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("spatial-cover")
+                            .cursor_pointer()
+                            .w_full()
+                            .h(px(214.0))
+                            .rounded_2xl()
+                            .overflow_hidden()
+                            .bg(t.bg_card)
+                            .border_1()
+                            .border_color(crate::theme::rgb_with_alpha(pal.c3, 0x55))
+                            .shadow(vec![BoxShadow {
+                                color: bloom_b.into(),
+                                offset: point(px(0.0), px(8.0)),
+                                blur_radius: px(24.0),
+                                spread_radius: px(-4.0),
+                                inset: false,
+                            }])
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.current_track().is_some() {
+                                    this.navigate_to(ActiveView::NowPlaying);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(match thumb_path {
+                                Some(p) => img(p)
+                                    .size_full()
+                                    .rounded(px(15.0))
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element(),
+                                None => div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("icons/music.svg", 40.0, t.text_dim))
+                                    .into_any_element(),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(t.text_muted)
+                                    .truncate()
+                                    .child(artist),
+                            )
+                            .child(
+                                div()
+                                    .mt_0p5()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff0f))
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_xs()
+                                    .text_color(t.accent_teal)
+                                    .child(if self.ytm_synced {
+                                        "SPATIAL • YT MUSIC SYNC"
+                                    } else {
+                                        "SPATIAL AUDIO • BENTO"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        // Glowing waveform spectrum visualizer (60 FPS)
+                        div()
+                            .w_full()
+                            .h(px(46.0))
+                            .px_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(2.5))
+                            .children((0..bar_count).map(|i| {
+                                let frac = i as f32 / (bar_count.saturating_sub(1).max(1) as f32);
+                                let bin_idx = ((frac * (spec.len().saturating_sub(1) as f32)).round() as usize)
+                                    .min(spec.len().saturating_sub(1));
+                                let raw = spec.get(bin_idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                                let center_bias = 1.0 - ((frac - 0.5).abs() * 1.4).min(0.65);
+                                let h_px = if is_playing_now {
+                                    (4.0 + raw * 38.0 * center_bias).clamp(4.0, 42.0)
+                                } else {
+                                    let idle_wave = ((self.splash_start.elapsed().as_secs_f32() * 1.8
+                                        + i as f32 * 0.42)
+                                        .sin()
+                                        * 0.5
+                                        + 0.5)
+                                        * 7.0;
+                                    4.0 + idle_wave * center_bias
+                                };
+                                let (r, g, b) = pal.sample_rgb(frac);
+                                let rgb_bar = ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff);
+                                div()
+                                    .w(px(3.5))
+                                    .h(px(h_px))
+                                    .rounded_full()
+                                    .bg(crate::theme::rgb_with_alpha(
+                                        rgb_bar,
+                                        if is_playing_now { 0xee } else { 0x77 },
+                                    ))
+                            })),
+                    )
+                    .child(
+                        // Interactive read-only synced lyrics bento card (click line to seek)
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .min_h(px(110.0))
+                            .p_3()
+                            .rounded_2xl()
+                            .bg(linear_gradient(
+                                135.0,
+                                linear_color_stop(crate::theme::rgb_with_alpha(pal.c1, 0x20), 0.0),
+                                linear_color_stop(crate::theme::rgb_with_alpha(pal.c3, 0x16), 1.0),
+                            ))
+                            .border_1()
+                            .border_color(crate::theme::rgb_with_alpha(pal.c2, 0x66))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.accent_teal)
+                                            .child(self.tr("Lirik Tersinkron", "Synced Lyrics")),
+                                    )
+                                    .when(lyric_synced, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(t.text_dim)
+                                                .child(self.tr("Klik baris", "Click to seek")),
+                                        )
+                                    }),
+                            )
+                            .child(if !lyric_lines.is_empty() {
+                                div()
+                                    .id("spatial-lyrics-scroll")
+                                    .flex_1()
+                                    .min_h(px(0.0))
+                                    .overflow_y_scroll()
+                                    .pr_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .children(lyric_lines.into_iter().map(|(i, ts_opt, text)| {
+                                        let is_active = lyric_active_idx == Some(i);
+                                        let can_seek = ts_opt.is_some();
+                                        div()
+                                            .id(SharedString::from(format!("spatial-lyric-{}", i)))
+                                            .when(can_seek, |el| el.cursor_pointer())
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .bg(if is_active {
+                                                crate::theme::rgb_with_alpha(pal.c1, 0x2a)
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .hover(|s| {
+                                                if can_seek {
+                                                    s.bg(rgba(0xffffff12))
+                                                } else {
+                                                    s
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(ts) = ts_opt {
+                                                    this.current_sec = ts;
+                                                    this.audio.seek(ts);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .text_xs()
+                                            .font_weight(if is_active {
+                                                gpui::FontWeight::BOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_active {
+                                                t.text
+                                            } else {
+                                                t.text_dim
+                                            })
+                                            .child(text)
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child(self.tr(
+                                        "Lirik belum tersedia untuk lagu ini.",
+                                        "No lyrics available for this track yet.",
+                                    ))
+                                    .into_any_element()
+                            }),
+                    ),
+            )
+            .child(
+                // Quick controls row
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("spatial-add-pl")
+                                    .cursor_pointer()
+                                    .p_2()
+                                    .rounded_xl()
+                                    .bg(rgba(0xffffff0a))
+                                    .hover(|s| s.bg(t.bg_card_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(tr) = this.current_track().cloned() {
+                                            this.add_to_playlist_track = Some(tr);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(icon("icons/plus.svg", 15.0, t.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .id("spatial-like")
+                                    .cursor_pointer()
+                                    .p_2()
+                                    .rounded_xl()
+                                    .bg(if is_liked {
+                                        t.accent_rose_soft
+                                    } else {
+                                        rgba(0xffffff0a)
+                                    })
+                                    .hover(|s| s.bg(t.bg_card_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(tr) = this.current_track().cloned() {
+                                            this.toggle_like(&tr);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(icon(
+                                        if is_liked {
+                                            "icons/heart-filled.svg"
+                                        } else {
+                                            "icons/heart.svg"
+                                        },
+                                        15.0,
+                                        if is_liked { t.accent_rose } else { t.text_muted },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("spatial-open-np")
+                            .cursor_pointer()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_xl()
+                            .bg(t.accent_rose_soft)
+                            .border_1()
+                            .border_color(crate::theme::rgb_with_alpha(pal.c1, 0x77))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .hover(|s| s.bg(t.bg_card_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.current_track().is_some() {
+                                    this.navigate_to(ActiveView::NowPlaying);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(self.tr("Lirik", "Lyrics")),
+                    ),
+            )
+    }
 }
 
 impl Render for MvtApp {
@@ -8336,9 +9052,9 @@ impl Render for MvtApp {
             .store(window.is_window_active(), Ordering::Relaxed);
         let pal = crate::theme::palette_by_id(&self.theme_id);
         let t = if self.lite_mode {
-            Theme::lite_with_palette(pal)
+            Theme::lite_with_palette_mode(pal, self.dark_mode)
         } else {
-            Theme::normal_with_palette(pal)
+            Theme::normal_with_palette_mode(pal, self.dark_mode)
         };
 
         let main_content = match self.active_view.clone() {
@@ -8728,29 +9444,39 @@ impl Render for MvtApp {
                 }),
             );
 
-        // Background ambient gradient mengikuti tema aktif
+        // Background ambient gradient mengikuti tema aktif (lebih kaya di Light/Klasik, lebih pekat di Dark OLED)
         if !self.lite_mode {
             let pal_bg = crate::theme::palette_by_id(&self.theme_id);
+            let (a1, a2, a3) = if self.dark_mode {
+                (0x1e, 0x1a, 0x12)
+            } else {
+                (0x46, 0x40, 0x2c)
+            };
+            let tail = if self.dark_mode {
+                rgba(0x00000000)
+            } else {
+                rgba(0x0b0e1a00)
+            };
             root = root
                 .child(
                     div().absolute().inset_0().bg(linear_gradient(
                         135.0,
-                        linear_color_stop(crate::theme::rgb_with_alpha(pal_bg.c1, 0x2a), 0.0),
-                        linear_color_stop(rgba(0x07070e00), 0.54),
+                        linear_color_stop(crate::theme::rgb_with_alpha(pal_bg.c1, a1), 0.0),
+                        linear_color_stop(tail, 0.54),
                     )),
                 )
                 .child(
                     div().absolute().inset_0().bg(linear_gradient(
                         315.0,
-                        linear_color_stop(crate::theme::rgb_with_alpha(pal_bg.c3, 0x26), 0.0),
-                        linear_color_stop(rgba(0x07070e00), 0.54),
+                        linear_color_stop(crate::theme::rgb_with_alpha(pal_bg.c3, a2), 0.0),
+                        linear_color_stop(tail, 0.54),
                     )),
                 )
                 .child(
                     div().absolute().inset_0().bg(linear_gradient(
                         180.0,
-                        linear_color_stop(crate::theme::rgb_with_alpha(pal_bg.c2, 0x1a), 0.30),
-                        linear_color_stop(rgba(0x07070e00), 0.80),
+                        linear_color_stop(crate::theme::rgb_with_alpha(pal_bg.c2, a3), 0.30),
+                        linear_color_stop(tail, 0.80),
                     )),
                 );
         }
@@ -8785,8 +9511,6 @@ impl Render for MvtApp {
             .w_full()
             .px_3()
             .bg(t.bg_topbar)
-            .border_b_1()
-            .border_color(rgba(0xffffff12))
             .flex()
             .items_center()
             .justify_between()
@@ -8914,61 +9638,96 @@ impl Render for MvtApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
                             .min_h(px(0.0))
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             .child(self.render_topbar(t, window, cx))
-                            .child(if is_now_playing {
+                            .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(0.0))
                                     .min_h(px(0.0))
                                     .overflow_hidden()
                                     .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .px_7()
-                                    .py_5()
-                                    .child(
-                                        div().flex_shrink_0().child(
-                                            img(self.logo_path.clone())
-                                                .h(px(44.0))
-                                                .object_fit(ObjectFit::Contain),
-                                        ),
-                                    )
-                                    .child(
+                                    .child(if is_now_playing {
                                         div()
                                             .flex_1()
+                                            .min_w(px(0.0))
                                             .min_h(px(0.0))
                                             .overflow_hidden()
-                                            .child(main_content),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .id("main-scroll")
-                                    .flex_1()
-                                    .min_h(px(0.0))
-                                    .overflow_y_scroll()
-                                    .px_7()
-                                    .py_6()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_5()
-                                    .child(
-                                        div().flex_shrink_0().child(
-                                            img(self.logo_path.clone())
-                                                .h(px(52.0))
-                                                .object_fit(ObjectFit::Contain),
-                                        ),
-                                    )
-                                    .child(main_content)
-                                    .into_any_element()
-                            }),
-                    )
-                    .when(self.queue_open && !is_now_playing, |el| {
-                        el.child(self.render_queue_drawer(t, cx))
-                    }),
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .px_7()
+                                            .py_4()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .min_h(px(0.0))
+                                                    .overflow_hidden()
+                                                    .child(main_content),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id("main-scroll")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .min_h(px(0.0))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.main_scroll)
+                                            .on_scroll_wheel(cx.listener(
+                                                |this, ev: &ScrollWheelEvent, _, cx| {
+                                                    if ev.modifiers.control {
+                                                        return;
+                                                    }
+                                                    let dy = match ev.delta {
+                                                        ScrollDelta::Lines(p) => p.y * 28.0,
+                                                        ScrollDelta::Pixels(p) => {
+                                                            f32::from(p.y) * 0.35
+                                                        }
+                                                    };
+                                                    if dy.abs() < 0.01 {
+                                                        return;
+                                                    }
+                                                    let actual_y =
+                                                        f32::from(this.main_scroll.offset().y);
+                                                    if !this.main_scroll_active
+                                                        || (actual_y
+                                                            - this.main_scroll_current_y)
+                                                            .abs()
+                                                            > 40.0
+                                                    {
+                                                        this.main_scroll_current_y = actual_y;
+                                                        this.main_scroll_target_y = actual_y;
+                                                    }
+                                                    this.main_scroll_target_y =
+                                                        (this.main_scroll_target_y + dy).min(0.0);
+                                                    this.main_scroll_active = true;
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .px_6()
+                                            .pt_2()
+                                            .pb_5()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_5()
+                                            .child(main_content)
+                                            .into_any_element()
+                                    })
+                                    .when(self.queue_open && !is_now_playing, |el| {
+                                        el.child(self.render_queue_drawer(t, cx))
+                                    })
+                                    .when(!self.queue_open && !is_now_playing, |el| {
+                                        el.child(self.render_spatial_now_playing_panel(t, cx))
+                                    }),
+                            ),
+                    ),
             )
             .child(div().relative().child(self.render_playerbar(t, cx)));
 
