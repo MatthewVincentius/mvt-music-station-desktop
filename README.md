@@ -13,6 +13,10 @@
   - Mendukung tempel URL lagu / playlist YouTube dan Spotify langsung di kotak pencarian (`Ctrl+V` → `Enter`).
 
 ## CARA INSTALASI
+**Cara 1**
+Login Youtube Music pada menu Setting
+
+**Cara 2**
 1. Download .exe Latest di Releases
 2. Setup .exe nya
 3. Add extention browser: https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc?pli=1
