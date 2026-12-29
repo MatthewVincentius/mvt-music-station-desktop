@@ -1,9 +1,9 @@
 #![windows_subsystem = "windows"]
 
 use gpui::{
-    div, prelude::*, px, relative, rgb, rgba, size, App, AppContext, Bounds, Context, IntoElement,
-    ParentElement, QuitMode, Render, TitlebarOptions, Window, WindowBounds, WindowKind,
-    WindowOptions,
+    div, img, prelude::*, px, relative, rgb, rgba, size, App, AppContext, Bounds, Context,
+    IntoElement, ParentElement, QuitMode, Render, TitlebarOptions, Window, WindowBounds,
+    WindowKind, WindowOptions,
 };
 use gpui_platform::application;
 use std::fs::{self, File};
@@ -23,6 +23,7 @@ const UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MVTMusicStation";
 
 const PAYLOAD_ZIP: &[u8] = include_bytes!("../payload.zip");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/mvt-icon.png");
 
 enum SetupMsg {
     DefaultDir(PathBuf),
@@ -35,6 +36,7 @@ enum SetupMsg {
 struct InstallerApp {
     tx: Sender<SetupMsg>,
     rx: Receiver<SetupMsg>,
+    icon_path: PathBuf,
     install_dir: PathBuf,
     picking_folder: bool,
     installing: bool,
@@ -48,6 +50,8 @@ struct InstallerApp {
 impl InstallerApp {
     fn new(cx: &mut Context<Self>) -> Self {
         let (tx, rx) = mpsc::channel::<SetupMsg>();
+        let icon_path = std::env::temp_dir().join("mvt-setup-icon.png");
+        let _ = fs::write(&icon_path, APP_ICON_PNG);
         let install_dir = fast_default_install_root();
         let tx_reg = tx.clone();
         thread::spawn(move || {
@@ -127,6 +131,7 @@ impl InstallerApp {
         Self {
             tx,
             rx,
+            icon_path,
             install_dir,
             picking_folder: false,
             installing: false,
@@ -212,20 +217,10 @@ impl Render for InstallerApp {
                     .items_center()
                     .gap_4()
                     .child(
-                        div()
-                            .w(px(52.0))
-                            .h(px(52.0))
-                            .rounded_xl()
-                            .bg(rgb(0x161229))
-                            .border_1()
-                            .border_color(rgb(0xf03098))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(0xf03098))
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("MVT"),
+                        img(self.icon_path.clone())
+                            .w(px(56.0))
+                            .h(px(56.0))
+                            .rounded_xl(),
                     )
                     .child(
                         div()

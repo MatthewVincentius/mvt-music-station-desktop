@@ -9383,7 +9383,15 @@ impl Render for MvtApp {
                                 .text_lg()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(t.text)
-                                .child(format!("{} ({} lagu)", pl_name, list.len())),
+                                .child(if self.lang == "en" {
+                                    if list.len() == 1 {
+                                        format!("{} (1 song)", pl_name)
+                                    } else {
+                                        format!("{} ({} songs)", pl_name, list.len())
+                                    }
+                                } else {
+                                    format!("{} ({} lagu)", pl_name, list.len())
+                                }),
                         )
                         .child({
                             let pl_name_btn = pl_name.clone();
@@ -9415,7 +9423,11 @@ impl Render for MvtApp {
                                             window.focus(&this.new_pl_focus, cx);
                                             cx.notify();
                                         }))
-                                        .child("Ubah Nama"),
+                                        .child(if self.lang == "en" {
+                                            "Rename"
+                                        } else {
+                                            "Ubah Nama"
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -9439,7 +9451,11 @@ impl Render for MvtApp {
                                             cx.notify();
                                         }))
                                         .child(icon("icons/close.svg", 12.0, t.accent_rose))
-                                        .child("Hapus Playlist"),
+                                        .child(if self.lang == "en" {
+                                            "Delete Playlist"
+                                        } else {
+                                            "Hapus Playlist"
+                                        }),
                                 )
                         }),
                 );
@@ -9454,7 +9470,11 @@ impl Render for MvtApp {
                             .bg(t.bg_card)
                             .text_xs()
                             .text_color(t.text_muted)
-                            .child("Playlist ini masih kosong. Tambahkan lagu dengan tombol +."),
+                            .child(if self.lang == "en" {
+                                "This playlist is empty. Add songs with the + button."
+                            } else {
+                                "Playlist ini masih kosong. Tambahkan lagu dengan tombol +."
+                            }),
                     );
                 } else {
                     for (i, tr) in list.iter().enumerate() {
@@ -10081,7 +10101,13 @@ impl Render for MvtApp {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(t.text)
                                     .child(if self.rename_playlist_id.is_some() {
-                                        "Ubah Nama Playlist"
+                                        if self.lang == "en" {
+                                            "Rename Playlist"
+                                        } else {
+                                            "Ubah Nama Playlist"
+                                        }
+                                    } else if self.lang == "en" {
+                                        "Create New Playlist"
                                     } else {
                                         "Buat Playlist Baru"
                                     }),
@@ -10101,7 +10127,11 @@ impl Render for MvtApp {
                                         t.text
                                     })
                                     .child(if self.new_pl_name.is_empty() {
-                                        "Ketik nama playlist...".to_string()
+                                        if self.lang == "en" {
+                                            "Type playlist name...".to_string()
+                                        } else {
+                                            "Ketik nama playlist...".to_string()
+                                        }
                                     } else {
                                         self.new_pl_name.clone()
                                     }),
@@ -10125,7 +10155,11 @@ impl Render for MvtApp {
                                                 this.rename_playlist_id = None;
                                                 cx.notify();
                                             }))
-                                            .child("Batal"),
+                                            .child(if self.lang == "en" {
+                                                "Cancel"
+                                            } else {
+                                                "Batal"
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -10147,7 +10181,13 @@ impl Render for MvtApp {
                                                 cx.notify();
                                             }))
                                             .child(if self.rename_playlist_id.is_some() {
-                                                "Simpan"
+                                                if self.lang == "en" {
+                                                    "Save"
+                                                } else {
+                                                    "Simpan"
+                                                }
+                                            } else if self.lang == "en" {
+                                                "Create"
                                             } else {
                                                 "Buat"
                                             }),
