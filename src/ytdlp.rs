@@ -180,10 +180,16 @@ pub fn transcode_to_mp3(input: &Path, vid: &str) -> Result<PathBuf, String> {
         "-i",
         &input.to_string_lossy(),
         "-vn",
+        "-sn",
+        "-dn",
+        "-threads",
+        "0",
         "-acodec",
         "libmp3lame",
-        "-ab",
+        "-b:a",
         "192k",
+        "-compression_level",
+        "7",
         "-ar",
         "44100",
         &tmp_out.to_string_lossy(),
@@ -272,8 +278,9 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
         cmd.args([
             "--no-playlist",
             "--no-warnings",
-            "--no-cache-dir",
             "--force-ipv4",
+            "--concurrent-fragments",
+            "4",
             "--extractor-retries",
             "1",
             "--retries",
@@ -281,7 +288,7 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
             "--fragment-retries",
             "1",
             "--socket-timeout",
-            "8",
+            "6",
             "-o",
             &output_tpl_str,
             &url,
@@ -332,17 +339,17 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
     // agar tidak memicu bot-check YouTube akibat 4 request tanpa cookies di awal.
     if let Some(cp) = cookies_opt {
         attempts.push((true, Some(cp), None, Some(fmt_primary), Some("abr,asr"), 0));
-        attempts.push((true, Some(cp), None, Some(fmt_fallback), None, 200));
-        attempts.push((true, Some(cp), Some("tv,web_safari"), Some(fmt_any), None, 200));
-        attempts.push((true, Some(cp), None, None, None, 200));
+        attempts.push((true, Some(cp), None, Some(fmt_fallback), None, 80));
+        attempts.push((true, Some(cp), Some("tv,web_safari"), Some(fmt_any), None, 80));
+        attempts.push((true, Some(cp), None, None, None, 80));
     }
 
     // Fallback tanpa cookies jika diperlukan
-    attempts.push((false, None, None, Some(fmt_primary), Some("abr,asr"), 150));
-    attempts.push((false, None, Some("android_vr,ios,web"), Some(fmt_primary), Some("abr,asr"), 150));
-    attempts.push((false, None, Some("mweb,tv_simply,web_safari"), Some(fmt_fallback), None, 200));
-    attempts.push((false, None, Some("android,ios"), Some(fmt_any), None, 200));
-    attempts.push((false, None, None, None, None, 200));
+    attempts.push((false, None, None, Some(fmt_primary), Some("abr,asr"), 80));
+    attempts.push((false, None, Some("android_vr,ios,web"), Some(fmt_primary), Some("abr,asr"), 80));
+    attempts.push((false, None, Some("mweb,tv_simply,web_safari"), Some(fmt_fallback), None, 80));
+    attempts.push((false, None, Some("android,ios"), Some(fmt_any), None, 80));
+    attempts.push((false, None, None, None, None, 80));
 
     for (used_cookies, cookie_path, client, fmt, sort_spec, delay_ms) in attempts {
         if delay_ms > 0 {

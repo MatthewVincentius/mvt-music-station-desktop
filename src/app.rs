@@ -375,6 +375,8 @@ pub struct MvtApp {
     main_scroll: ScrollHandle,
     main_scroll_current_y: f32,
     main_scroll_target_y: f32,
+    main_scroll_velocity: f32,
+    main_scroll_last_tick: std::time::Instant,
     main_scroll_active: bool,
     needs_queue_scroll: bool,
     was_side_queue_visible: bool,
@@ -577,6 +579,8 @@ impl MvtApp {
             main_scroll: ScrollHandle::new(),
             main_scroll_current_y: 0.0,
             main_scroll_target_y: 0.0,
+            main_scroll_velocity: 0.0,
+            main_scroll_last_tick: std::time::Instant::now(),
             main_scroll_active: false,
             needs_queue_scroll: last_queue_index.is_some(),
             was_side_queue_visible: false,
@@ -702,6 +706,7 @@ impl MvtApp {
                 }
             }
             self.main_scroll_active = false;
+            self.main_scroll_velocity = 0.0;
             self.active_view = target;
         }
     }
@@ -710,6 +715,7 @@ impl MvtApp {
         while let Some(prev) = self.nav_history.pop() {
             if prev != self.active_view {
                 self.main_scroll_active = false;
+                self.main_scroll_velocity = 0.0;
                 self.active_view = prev;
                 self.prev_view = self
                     .nav_history
@@ -721,10 +727,12 @@ impl MvtApp {
         }
         if self.prev_view != self.active_view {
             self.main_scroll_active = false;
+            self.main_scroll_velocity = 0.0;
             self.active_view = self.prev_view.clone();
             self.prev_view = ActiveView::Home;
         } else {
             self.main_scroll_active = false;
+            self.main_scroll_velocity = 0.0;
             self.active_view = ActiveView::Home;
         }
     }
@@ -732,9 +740,13 @@ impl MvtApp {
     fn start_event_pump(&self, cx: &mut Context<Self>) {
         let mut splash_active = !self.splash_done;
         let mut anim_60fps = true;
+        let mut scroll_fast = false;
         let mut win_active = true;
         cx.spawn(async move |this, cx| loop {
-            let delay = if splash_active || (win_active && anim_60fps) {
+            let delay = if win_active && scroll_fast {
+                // Saat scrolling aktif, pakai 8ms agar VSync 60Hz tidak kelewat (menghindari patah-patah Windows timer 15.6ms).
+                Duration::from_millis(8)
+            } else if splash_active || (win_active && anim_60fps) {
                 // Semua animasi (splash, hero banner sheen, refresh spin, visualizer) berjalan mulus 60 FPS.
                 Duration::from_millis(16)
             } else if !win_active {
@@ -747,6 +759,7 @@ impl MvtApp {
             cx.background_executor().timer(delay).await;
             let mut next_splash_active = false;
             let mut next_anim_60fps = false;
+            let mut next_scroll_fast = false;
             let mut next_win_active = crate::tray::is_main_window_active();
             let keep_going = cx.update(|cx| {
                 if let Some(entity) = this.upgrade() {
@@ -788,17 +801,37 @@ impl MvtApp {
                         }
                         let mut scroll_dirty = false;
                         if app.main_scroll_active {
-                            let diff = app.main_scroll_target_y - app.main_scroll_current_y;
-                            if diff.abs() < 0.25 {
-                                app.main_scroll_current_y = app.main_scroll_target_y;
+                            let now = std::time::Instant::now();
+                            let dt = now
+                                .duration_since(app.main_scroll_last_tick)
+                                .as_secs_f32()
+                                .clamp(0.001, 0.045);
+                            app.main_scroll_last_tick = now;
+
+                            // Semi-implicit critically damped spring: halus tanpa sentakan awal di setiap notch scroll wheel.
+                            let omega = 9.5_f32;
+                            let x = app.main_scroll_current_y - app.main_scroll_target_y;
+                            let v = app.main_scroll_velocity;
+                            let f = 1.0 + omega * dt;
+                            let oo = omega * omega;
+                            let det_inv = 1.0 / (f + dt * dt * oo);
+                            let mut next_y =
+                                app.main_scroll_target_y + (f * x + dt * v) * det_inv;
+                            let mut next_v = (v - dt * oo * x) * det_inv;
+
+                            let diff = app.main_scroll_target_y - next_y;
+                            if diff.abs() < 0.25 && next_v.abs() < 4.0 {
+                                next_y = app.main_scroll_target_y;
+                                next_v = 0.0;
                                 app.main_scroll_active = false;
-                            } else {
-                                app.main_scroll_current_y += diff * 0.095;
                             }
+                            app.main_scroll_current_y = next_y;
+                            app.main_scroll_velocity = next_v;
                             app.main_scroll
                                 .set_offset(point(px(0.0), px(app.main_scroll_current_y)));
                             scroll_dirty = true;
                         }
+                        next_scroll_fast = live_active && app.main_scroll_active;
                         let anim_dirty = live_active
                             && (scroll_dirty
                                 || app.is_playing
@@ -822,6 +855,7 @@ impl MvtApp {
             });
             splash_active = next_splash_active;
             anim_60fps = next_anim_60fps;
+            scroll_fast = next_scroll_fast;
             win_active = next_win_active;
             if !keep_going {
                 break;
@@ -2049,6 +2083,9 @@ impl MvtApp {
         let Some(cur) = self.current_track().cloned() else {
             return;
         };
+        if self.is_loading_audio {
+            return;
+        }
         if self.restored_unloaded {
             self.start_play_track(cur);
             return;
@@ -2881,7 +2918,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v4.0.4")),
+                            .child(div().text_color(t.text_muted).child("v4.0.5")),
                     ),
             )
     }
@@ -3518,7 +3555,12 @@ impl MvtApp {
             )
     }
 
-    fn render_home(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_home(
+        &self,
+        t: Theme,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut container = div().flex().flex_col().gap_7().pb_8();
 
         if let Some(hd) = &self.home_data {
@@ -3568,7 +3610,9 @@ impl MvtApp {
             let hero_info: Option<(String, String, String, String, Option<(ShelfItem, Vec<ShelfItem>)>)> =
                 if let Some(cur) = self.current_track().cloned() {
                     Some((
-                        if self.is_playing {
+                        if self.is_loading_audio {
+                            self.tr("MEMUAT AUDIO...", "LOADING...").into()
+                        } else if self.is_playing {
                             self.tr("SEDANG DIPUTAR", "NOW PLAYING").into()
                         } else {
                             self.tr("DIJEDA", "PAUSED").into()
@@ -3702,6 +3746,8 @@ impl MvtApp {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
                                         .flex()
                                         .flex_col()
                                         .gap_2p5()
@@ -3735,30 +3781,46 @@ impl MvtApp {
                                             ),
                                         )
                                         .child({
-                                            let title_len = title.chars().count();
-                                            let is_long = title_len > 38;
-                                            let scroll_offset = if is_long && !self.lite_mode {
-                                                // Smooth 60 FPS rolling marquee: jeda sejenak di awal, lalu geser mulus ke kiri
-                                                let cycle = 10.0_f32;
-                                                let t_m = (self.splash_start.elapsed().as_secs_f32())
-                                                    .rem_euclid(cycle);
-                                                let travel = ((title_len.saturating_sub(34) as f32) * 14.0)
-                                                    .clamp(80.0, 560.0);
-                                                if t_m < 1.8 {
-                                                    0.0
-                                                } else if t_m < 7.8 {
-                                                    let p = (t_m - 1.8) / 6.0;
-                                                    let eased = 0.5 - 0.5 * (p * std::f32::consts::PI).cos();
-                                                    -travel * eased
-                                                } else if t_m < 9.2 {
-                                                    -travel
-                                                } else {
-                                                    let p = (t_m - 9.2) / 0.8;
-                                                    -travel * (1.0 - p)
-                                                }
+                                            // Estimasi lebar visual judul (px) membedakan karakter CJK, kapital, dan sempit
+                                            let visual_w: f32 = title
+                                                .chars()
+                                                .map(|c| {
+                                                    if c >= '\u{2E80}' {
+                                                        24.0
+                                                    } else if matches!(
+                                                        c,
+                                                        ' ' | 'i' | 'l' | 't' | 'j' | '.' | ',' | ':' | ';' | '|' | '-' | '\'' | '"' | '(' | ')'
+                                                    ) {
+                                                        7.5
+                                                    } else if c.is_ascii_uppercase()
+                                                        || matches!(c, 'm' | 'w' | 'M' | 'W')
+                                                    {
+                                                        15.5
+                                                    } else {
+                                                        13.0
+                                                    }
+                                                })
+                                                .sum();
+                                            let slot_w = visual_w.ceil();
+                                            let avail_w = (viewport_w / self.zoom_level.max(0.5)
+                                                - 826.0)
+                                                .max(260.0);
+                                            let overflow_px = slot_w - avail_w;
+                                            let gap_px = 48.0_f32;
+                                            let is_long = overflow_px > 6.0;
+                                            let animate_marquee = is_long && !self.lite_mode;
+                                            let period = (slot_w + gap_px).max(120.0);
+                                            let scroll_offset = if animate_marquee {
+                                                // Seamless one-way ticker: setiap salinan dikunci di slot `slot_w`, sehingga saat wrap di `period` salinan #2 tepat di x=0 (nol patah).
+                                                let speed_px_per_sec = 42.0_f32;
+                                                -(self.splash_start.elapsed().as_secs_f32()
+                                                    * speed_px_per_sec)
+                                                    .rem_euclid(period)
                                             } else {
                                                 0.0
                                             };
+                                            let title_dup = title.clone();
+                                            let shelf_src_dup = shelf_src_title.clone();
                                             div()
                                                 .w_full()
                                                 .min_w(px(0.0))
@@ -3767,28 +3829,112 @@ impl MvtApp {
                                                 .items_center()
                                                 .child(
                                                     div()
-                                                        .id("hero-title")
                                                         .ml(px(scroll_offset))
                                                         .flex_shrink_0()
-                                                        .cursor_pointer()
-                                                        .whitespace_nowrap()
-                                                        .text_2xl()
-                                                        .font_weight(gpui::FontWeight::BOLD)
-                                                        .text_color(t.text)
-                                                        .hover(|s| s.text_color(rgba(0xfecdd3ff)))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if let Some((it, all)) =
-                                                                    &shelf_src_title
-                                                                {
-                                                                    this.open_shelf_item(it, all);
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .min_w(if animate_marquee {
+                                                                    px(slot_w)
                                                                 } else {
-                                                                    this.navigate_to(ActiveView::NowPlaying);
-                                                                }
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(title),
+                                                                    px(0.0)
+                                                                })
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .id("hero-title")
+                                                                        .flex_shrink_0()
+                                                                        .cursor_pointer()
+                                                                        .whitespace_nowrap()
+                                                                        .text_2xl()
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::BOLD,
+                                                                        )
+                                                                        .text_color(t.text)
+                                                                        .hover(|s| {
+                                                                            s.text_color(rgba(
+                                                                                0xfecdd3ff,
+                                                                            ))
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if let Some((
+                                                                                    it,
+                                                                                    all,
+                                                                                )) =
+                                                                                    &shelf_src_title
+                                                                                {
+                                                                                    this.open_shelf_item(
+                                                                                        it, all,
+                                                                                    );
+                                                                                } else {
+                                                                                    this.navigate_to(
+                                                                                        ActiveView::NowPlaying,
+                                                                                    );
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(title),
+                                                                ),
+                                                        )
+                                                        .when(animate_marquee, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .w(px(gap_px))
+                                                                    .flex_shrink_0(),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .min_w(px(slot_w))
+                                                                    .flex_shrink_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        div()
+                                                                            .id("hero-title-dup")
+                                                                            .flex_shrink_0()
+                                                                            .cursor_pointer()
+                                                                            .whitespace_nowrap()
+                                                                            .text_2xl()
+                                                                            .font_weight(
+                                                                                gpui::FontWeight::BOLD,
+                                                                            )
+                                                                            .text_color(t.text)
+                                                                            .hover(|s| {
+                                                                                s.text_color(rgba(
+                                                                                    0xfecdd3ff,
+                                                                                ))
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this,
+                                                                                      _,
+                                                                                      _,
+                                                                                      cx| {
+                                                                                    if let Some((
+                                                                                        it,
+                                                                                        all,
+                                                                                    )) =
+                                                                                        &shelf_src_dup
+                                                                                    {
+                                                                                        this.open_shelf_item(
+                                                                                            it, all,
+                                                                                        );
+                                                                                    } else {
+                                                                                        this.navigate_to(
+                                                                                            ActiveView::NowPlaying,
+                                                                                        );
+                                                                                    }
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                            .child(title_dup),
+                                                                    ),
+                                                            )
+                                                        }),
                                                 )
                                         })
                                         .child(
@@ -3853,7 +3999,9 @@ impl MvtApp {
                                                             rgba(0xffffffff),
                                                         ))
                                                         .child(if is_current {
-                                                            if self.is_playing {
+                                                            if self.is_loading_audio {
+                                                                self.tr("Memuat...", "Loading...")
+                                                            } else if self.is_playing {
                                                                 self.tr("Jeda", "Pause")
                                                             } else {
                                                                 self.tr("Lanjutkan", "Resume")
@@ -8781,15 +8929,92 @@ impl MvtApp {
                             .flex_col()
                             .items_center()
                             .gap_1()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .truncate()
-                                    .child(title),
-                            )
+                            .child({
+                                let visual_w: f32 = title
+                                    .chars()
+                                    .map(|c| {
+                                        if ('\u{2e80}'..='\u{9fff}').contains(&c)
+                                            || ('\u{ac00}'..='\u{d7af}').contains(&c)
+                                            || ('\u{f900}'..='\u{ffef}').contains(&c)
+                                        {
+                                            14.0
+                                        } else if matches!(
+                                            c,
+                                            'i' | 'l' | 'I' | '!' | '|' | '.' | ',' | ':' | ';'
+                                                | '\'' | ' ' | '-' | '(' | ')'
+                                        ) {
+                                            4.8
+                                        } else if c.is_ascii_uppercase()
+                                            || matches!(c, 'm' | 'w' | 'M' | 'W')
+                                        {
+                                            9.5
+                                        } else {
+                                            7.8
+                                        }
+                                    })
+                                    .sum();
+                                let slot_w = visual_w.ceil();
+                                let avail_w = 260.0_f32;
+                                let gap_px = 38.0_f32;
+                                let is_long = (slot_w - avail_w) > 4.0;
+                                let animate_marquee = is_long && !self.lite_mode;
+                                if animate_marquee {
+                                    let period = (slot_w + gap_px).max(100.0);
+                                    let speed_px_per_sec = 34.0_f32;
+                                    let scroll_offset = -(self.splash_start.elapsed().as_secs_f32()
+                                        * speed_px_per_sec)
+                                        .rem_euclid(period);
+                                    let title_dup = title.clone();
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .ml(px(scroll_offset))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .min_w(px(slot_w))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(t.text)
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(gap_px))
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w(px(slot_w))
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(t.text)
+                                                        .child(title_dup),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w_full()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(t.text)
+                                        .truncate()
+                                        .child(title)
+                                        .into_any_element()
+                                }
+                            })
                             .child(
                                 div()
                                     .w_full()
@@ -8883,7 +9108,7 @@ impl MvtApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(t.accent_teal)
                                             .child(self.tr("Lirik Tersinkron", "Synced Lyrics")),
                                     )
@@ -8913,17 +9138,49 @@ impl MvtApp {
                                             .id(SharedString::from(format!("spatial-lyric-{}", i)))
                                             .when(can_seek, |el| el.cursor_pointer())
                                             .w_full()
-                                            .px_2()
-                                            .py_1()
+                                            .px_2p5()
+                                            .py_1p5()
                                             .rounded_lg()
-                                            .bg(if is_active {
-                                                crate::theme::rgb_with_alpha(pal.c1, 0x2a)
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                crate::theme::rgb_with_alpha(pal.c2, 0xaa)
                                             } else {
                                                 rgba(0x00000000)
                                             })
+                                            .bg(if is_active {
+                                                linear_gradient(
+                                                    90.0,
+                                                    linear_color_stop(
+                                                        crate::theme::rgb_with_alpha(pal.c1, 0x4c),
+                                                        0.0,
+                                                    ),
+                                                    linear_color_stop(
+                                                        crate::theme::rgb_with_alpha(pal.c3, 0x34),
+                                                        1.0,
+                                                    ),
+                                                )
+                                            } else {
+                                                linear_gradient(
+                                                    90.0,
+                                                    linear_color_stop(rgba(0x00000000), 0.0),
+                                                    linear_color_stop(rgba(0x00000000), 1.0),
+                                                )
+                                            })
+                                            .when(is_active, |el| {
+                                                el.shadow(vec![BoxShadow {
+                                                    color: crate::theme::rgb_with_alpha(
+                                                        pal.c1, 0x44,
+                                                    )
+                                                    .into(),
+                                                    offset: point(px(0.0), px(2.0)),
+                                                    blur_radius: px(10.0),
+                                                    spread_radius: px(-2.0),
+                                                    inset: false,
+                                                }])
+                                            })
                                             .hover(|s| {
                                                 if can_seek {
-                                                    s.bg(rgba(0xffffff12))
+                                                    s.bg(rgba(0xffffff18))
                                                 } else {
                                                     s
                                                 }
@@ -8939,12 +9196,12 @@ impl MvtApp {
                                             .font_weight(if is_active {
                                                 gpui::FontWeight::BOLD
                                             } else {
-                                                gpui::FontWeight::NORMAL
+                                                gpui::FontWeight::SEMIBOLD
                                             })
                                             .text_color(if is_active {
                                                 t.text
                                             } else {
-                                                t.text_dim
+                                                t.text_muted
                                             })
                                             .child(text)
                                     }))
@@ -9058,7 +9315,9 @@ impl Render for MvtApp {
         };
 
         let main_content = match self.active_view.clone() {
-            ActiveView::Home => self.render_home(t, cx).into_any_element(),
+            ActiveView::Home => self
+                .render_home(t, f32::from(window.viewport_size().width), cx)
+                .into_any_element(),
             ActiveView::NowPlaying => self.render_now_playing(t, cx).into_any_element(),
             ActiveView::Settings => self.render_settings(t, cx).into_any_element(),
             ActiveView::Search => {
@@ -9685,9 +9944,9 @@ impl Render for MvtApp {
                                                         return;
                                                     }
                                                     let dy = match ev.delta {
-                                                        ScrollDelta::Lines(p) => p.y * 28.0,
+                                                        ScrollDelta::Lines(p) => p.y * 24.0,
                                                         ScrollDelta::Pixels(p) => {
-                                                            f32::from(p.y) * 0.35
+                                                            f32::from(p.y) * 0.45
                                                         }
                                                     };
                                                     if dy.abs() < 0.01 {
@@ -9703,6 +9962,9 @@ impl Render for MvtApp {
                                                     {
                                                         this.main_scroll_current_y = actual_y;
                                                         this.main_scroll_target_y = actual_y;
+                                                        this.main_scroll_velocity = 0.0;
+                                                        this.main_scroll_last_tick =
+                                                            std::time::Instant::now();
                                                     }
                                                     this.main_scroll_target_y =
                                                         (this.main_scroll_target_y + dy).min(0.0);
