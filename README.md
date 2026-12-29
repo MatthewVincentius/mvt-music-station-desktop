@@ -14,7 +14,7 @@
 
 ## CARA INSTALASI
 **Cara 1**
-1. Login Youtube Music pada menu Setting
+- Login Youtube Music pada menu Setting
 
 **Cara 2**
 1. Download .exe Latest di Releases
