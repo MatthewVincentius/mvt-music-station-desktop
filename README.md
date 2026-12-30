@@ -10,7 +10,7 @@ Pemutar musik untuk Windows dan Linux dengan koleksi offline, antrean putar, dan
 
 | Platform | Paket | Cara memasang |
 | --- | --- | --- |
-| Windows x64 | [Installer 4.1.2](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.2/MVT-Music-Station-4.1.2-Setup.exe) | Jalankan installer dan pilih folder tujuan. FFmpeg dan yt-dlp sudah disertakan. |
+| Windows x64 | [Installer 4.1.2 – perbaikan romaji](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.2/MVT-Music-Station-4.1.2-Romaji-Setup.exe) | Jalankan installer dan pilih folder tujuan. FFmpeg dan yt-dlp sudah disertakan. |
 | Ubuntu 24.04 / Linux Mint 22.x | [.deb](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.2/mvt-music-station_4.1.2-1_amd64.deb) | `sudo apt install ./mvt-music-station_4.1.2-1_amd64.deb` |
 | Fedora / Nobara | [.rpm](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.2/mvt-music-station-4.1.2-1.x86_64.rpm) | `sudo dnf install ./mvt-music-station-4.1.2-1.x86_64.rpm` |
 | Arch Linux / CachyOS | [.pkg.tar.zst](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.2/mvt-music-station-4.1.2-1-x86_64.pkg.tar.zst) | `sudo pacman -U ./mvt-music-station-4.1.2-1-x86_64.pkg.tar.zst` |
@@ -19,6 +19,10 @@ Pemutar musik untuk Windows dan Linux dengan koleksi offline, antrean putar, dan
 Paket Linux ditujukan untuk x86_64 dengan glibc 2.39 atau lebih baru dan driver Vulkan. Jalankan perintah di folder unduhan. Pastikan FFmpeg dan yt-dlp tersedia untuk pemutaran daring. Pemilih lokasi unduhan memerlukan Zenity. Pada desktop yang mendukung StatusNotifierItem, tutup jendela untuk melanjutkan musik dari tray. Tanpa dukungan tray, menutup jendela akan mengakhiri aplikasi.
 
 Di Windows, installer menggunakan lokasi instalasi sebelumnya saat memperbarui aplikasi. Untuk instalasi baru, folder awal adalah `D:\MVTMusicStation` jika drive D tersedia.
+
+**Pembaruan Windows 4.1.2:** installer romaji memuat perbaikan pembacaan kanji Jepang berdasarkan konteks dari commit `1d7a9ef`. Paket Linux dan installer Windows sebelumnya tetap tersedia. Hasil uji teks 200/200, tetapi pelafalan vokal yang ambigu belum seluruhnya terkonfirmasi.
+
+SHA-256 installer romaji: `526f33d2e5731e5532e49360ee8326e27a4414d14bc0568d16bb3821d82c497d`.
 
 ## Mendengarkan musik
 
