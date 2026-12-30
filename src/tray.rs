@@ -908,6 +908,8 @@ pub fn init(
     _on_next_track: std::sync::Arc<dyn Fn() + Send + Sync>,
     _on_quit: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) {
+    #[cfg(target_os = "linux")]
+    crate::linux::init_tray(_on_toggle_play, _on_next_track, _on_quit);
 }
 
 #[cfg(not(target_os = "windows"))]

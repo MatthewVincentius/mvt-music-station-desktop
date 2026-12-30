@@ -437,7 +437,7 @@ pub struct MvtApp {
     lang: String,
     audio_output_device: String,
     audio_output_devices: Vec<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     windows_startup: bool,
     ytm_history_sync: bool,
     ytm_reported_track: String,
@@ -668,7 +668,7 @@ impl MvtApp {
             lang,
             audio_output_device,
             audio_output_devices,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             windows_startup: false,
             ytm_history_sync,
             ytm_reported_track: String::new(),
@@ -812,9 +812,9 @@ impl MvtApp {
             let mut next_scroll_fast = false;
             let mut next_win_active = crate::tray::is_main_window_active();
             let keep_going = cx.update(|cx| {
-                #[cfg(target_os = "linux")]
-                crate::linux::poll(cx);
                 if let Some(entity) = this.upgrade() {
+                    #[cfg(target_os = "linux")]
+                    crate::linux::poll(cx, &entity);
                     entity.update(cx, |app, cx| {
                         let live_active = crate::tray::is_main_window_active();
                         let prev_active = app.window_active.swap(live_active, Ordering::Relaxed);
@@ -1437,10 +1437,10 @@ impl MvtApp {
     }
 
     fn open_settings(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         match crate::startup::enabled() {
             Ok(enabled) => self.windows_startup = enabled,
-            Err(err) => self.set_toast(format!("Windows Startup: {err}"), true),
+            Err(err) => self.set_toast(format!("Startup: {err}"), true),
         }
         self.settings_cookies_draft = self.cookies_path.clone();
         self.settings_sp_cookies_draft = self.sp_cookies_path.clone();
@@ -5200,10 +5200,14 @@ impl MvtApp {
                     ),
                     self.ytm_history_sync, Self::set_ytm_history_sync,
                 ),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 self.settings_toggle(
                     t, cx, ("set-startup-on", "set-startup-off"),
-                    self.tr("Mulai Bersama Windows", "Start with Windows"),
+                    if cfg!(windows) { self.tr("Mulai Bersama Windows", "Start with Windows") }
+                    else { self.tr("Mulai saat masuk", "Start at login") },
+                    #[cfg(target_os = "linux")]
+                    self.tr("Buka MVT Music Station otomatis saat masuk ke desktop.", "Open MVT Music Station automatically when you sign in."),
+                    #[cfg(windows)]
                     self.tr(
                         "Buka MVT Music Station otomatis saat masuk ke Windows.",
                         "Open MVT Music Station automatically when you sign in to Windows.",
@@ -5211,7 +5215,7 @@ impl MvtApp {
                     self.windows_startup,
                     |this, enabled| match crate::startup::set(enabled) {
                         Ok(()) => this.windows_startup = enabled,
-                        Err(err) => this.set_toast(format!("Windows Startup: {err}"), true),
+                        Err(err) => this.set_toast(format!("Startup: {err}"), true),
                     },
                 ),
             ])

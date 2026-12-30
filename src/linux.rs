@@ -54,10 +54,19 @@ pub fn claim() -> io::Result<Option<File>> {
     }
 }
 
-pub fn poll(cx: &mut gpui::App) {
-    let Some(socket) = ACTIVATE.get() else { return };
+pub fn poll(cx: &mut gpui::App, player: &gpui::Entity<crate::MvtApp>) {
     let mut message = [0; 8];
-    if socket.recv(&mut message).ok() != Some(4) || &message[..4] != b"open" {
+    let open = RESTORE.swap(false, Ordering::Relaxed)
+        || (ACTIVATE.get().and_then(|s| s.recv(&mut message).ok()) == Some(4)
+            && &message[..4] == b"open");
+    if cx.windows().is_empty() {
+        if open || !tray_ready() {
+            VISIBLE.store(true, Ordering::Relaxed);
+            crate::open_player(cx, player.clone());
+        }
+        return;
+    }
+    if !open {
         return;
     }
     if let Some(handle) = cx.windows().first().copied() {
@@ -71,4 +80,75 @@ pub fn poll(cx: &mut gpui::App) {
 
 pub fn visible() -> bool {
     VISIBLE.load(Ordering::Relaxed)
+}
+
+static RESTORE: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
+type Callback = std::sync::Arc<dyn Fn() + Send + Sync>;
+struct Tray(Callback, Callback, Callback);
+
+pub fn tray_ready() -> bool {
+    READY.load(Ordering::Acquire)
+}
+
+impl ksni::Tray for Tray {
+    fn id(&self) -> String {
+        "mvt-music-station".into()
+    }
+    fn title(&self) -> String {
+        "MVT Music Station".into()
+    }
+    fn icon_name(&self) -> String {
+        self.id()
+    }
+    fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
+        RESTORE.store(true, Ordering::Relaxed);
+    }
+    fn tray_available(&self) {
+        READY.store(true, Ordering::Release);
+    }
+    fn tray_unavailable(&self, _: ksni::Error) -> bool {
+        READY.store(false, Ordering::Release);
+        true
+    }
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::StandardItem;
+        vec![
+            StandardItem {
+                label: "MVT Music Station".into(),
+                activate: Box::new(|_, _| RESTORE.store(true, Ordering::Relaxed)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Play / Pause".into(),
+                activate: Box::new(|s: &mut Self, _| (s.0)()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Next".into(),
+                activate: Box::new(|s: &mut Self, _| (s.1)()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Quit".into(),
+                activate: Box::new(|s: &mut Self, _| (s.2)()),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+pub fn init_tray(toggle: Callback, next: Callback, quit: Callback) {
+    use ksni::blocking::TrayMethods;
+    static HANDLE: OnceLock<ksni::blocking::Handle<Tray>> = OnceLock::new();
+    std::thread::spawn(move || {
+        if let Ok(handle) = Tray(toggle, next, quit).spawn() {
+            let _ = HANDLE.set(handle);
+            READY.store(true, Ordering::Release);
+        }
+    });
 }

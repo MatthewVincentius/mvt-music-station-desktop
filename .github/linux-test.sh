@@ -39,6 +39,11 @@ db.commit()
 PY
 for mode in tar appimage; do
   if [ "$mode" = appimage ]; then bin="$PWD/squashfs-root/AppRun"; fi
+  if [ "$mode" = tar ]; then
+    /usr/bin/python3 .github/tray-host.py &
+    host=$!
+    sleep 1
+  fi
   "$bin" >"evidence/$mode.log" 2>&1 &
   pid=$!
   sleep 12
@@ -57,6 +62,29 @@ for mode in tar appimage; do
   pactl list short sink-inputs || true
   timeout 8 ffmpeg -v error -f pulse -i @DEFAULT_MONITOR@ -t 2 -y "$HOME/audio.wav" || true
   ffmpeg -hide_banner -i "$HOME/audio.wav" -af volumedetect -f null - 2>&1 | grep volume || true
+  if [ "$mode" = tar ]; then
+    windows() { swaymsg -t get_tree | jq '[.. | objects | select(.shell? == "xdg_shell")] | length'; }
+    service=$(cat evidence/tray-service)
+    click 1415 15
+    test "$(windows)" = 0
+    kill -0 "$pid"
+    timeout 8 ffmpeg -v error -f pulse -i @DEFAULT_MONITOR@ -t 2 -y "$HOME/hidden.wav"
+    ffmpeg -hide_banner -i "$HOME/hidden.wav" -af volumedetect -f null - 2>&1 | grep 'max_volume: -2[0-9]'
+    timeout 6 "$bin"
+    sleep 3
+    test "$(windows)" = 1
+    click 1415 15
+    test "$(windows)" = 0
+    gdbus call --session --dest "$service" --object-path /StatusNotifierItem --method org.kde.StatusNotifierItem.Activate 0 0
+    sleep 3
+    test "$(windows)" = 1
+    click 1415 15
+    test "$(windows)" = 0
+    kill "$host"
+    sleep 4
+    test "$(windows)" = 1
+    echo 'Tray restore, background playback and host loss passed'
+  fi
   click 755 898
   grim evidence/$mode-paused.png
   click 81 799

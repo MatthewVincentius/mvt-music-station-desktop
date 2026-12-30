@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 install --no-install-recommends -y espeak-ng xauth sway grim jq xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb-xkb-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 install --no-install-recommends -y dbus-daemon python3-dbus python3-gi libglib2.0-bin espeak-ng xauth sway grim jq xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb-xkb-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -23,7 +23,7 @@ jobs:
           export CARGO_PROFILE_DEV_DEBUG=0
           cargo build --locked -j 3
           cp Cargo.lock evidence/
-          cargo test -j 3 | tee evidence/tests.txt
+          MVT_ISOLATED_STARTUP_TEST=1 XDG_CONFIG_HOME="$(mktemp -d)" cargo test -j 3 | tee evidence/tests.txt
         shell: bash
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -36,7 +36,7 @@ jobs:
           cp target/debug/mvt-music-station package/mvt-music-station
           cp target/debug/mvt-music-station squashfs-root/usr/bin/mvt-music-station
           pulseaudio --start --exit-idle-time=-1
-          xvfb-run -a -s '-screen 0 1440x960x24' bash .github/linux-test.sh
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x960x24' bash .github/linux-test.sh
       - name: Local AI alignment with synthetic speech
         run: |
           bash linux/build-whisper.sh
