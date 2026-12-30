@@ -373,6 +373,20 @@ struct PopupGuard {
     child: Option<Child>,
 }
 
+impl PopupGuard {
+    fn wait_for_shutdown(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Some(child) = self.child.as_mut() {
+            if child.try_wait().ok().flatten().is_some() {
+                self.child = None;
+                return;
+            }
+            if Instant::now() >= deadline { break; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 impl Drop for PopupGuard {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
@@ -401,8 +415,12 @@ fn managed_profile(path: &Path) -> Option<PathBuf> {
     if path == target.default_cookie_path() && target.has_persistent_profile() {
         return Some(target.persistent_profile_dir());
     }
+    session_profile(path, &session_root())
+}
+
+fn session_profile(path: &Path, root: &Path) -> Option<PathBuf> {
     let dir = path.parent()?;
-    if dir.parent()? != session_root()
+    if dir.parent()? != root
         || !dir.file_name()?.to_str()?.starts_with("session-")
         || path.file_name()? != "youtube.txt"
     {
@@ -411,7 +429,16 @@ fn managed_profile(path: &Path) -> Option<PathBuf> {
     let profile = dir.join("profile");
     profile.is_dir().then_some(profile)
 }
-pub fn login_youtube() -> Result<PathBuf, String> {
+static YOUTUBE_BROWSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn login_youtube(current: &Path) -> Result<PathBuf, String> {
+    let _guard = YOUTUBE_BROWSER.lock().map_err(|_| "Session unavailable")?;
+    if let Some(profile) = managed_profile(current) {
+        let staged = tempfile::NamedTempFile::new_in(current.parent().ok_or("Session folder missing")?)
+            .map_err(|e| e.to_string())?.into_temp_path();
+        open_login_window(LoginTarget::YouTubeMusic, profile, staged.to_path_buf())?;
+        return accept_renewal(staged, current, Ok(current.to_path_buf()));
+    }
     let root = session_root();
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let dir = tempfile::Builder::new()
@@ -430,6 +457,7 @@ pub fn can_renew(path: &Path) -> bool {
     managed_profile(path).is_some()
 }
 pub fn renew_youtube(path: &Path) -> Result<tempfile::TempPath, String> {
+    let _guard = YOUTUBE_BROWSER.try_lock().map_err(|_| "Session refresh busy")?;
     static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
     let profile = managed_profile(path).ok_or("Not an MVT session")?;
     let mut last = LAST.try_lock().map_err(|_| "Session refresh busy")?;
@@ -508,6 +536,7 @@ fn open_login_window(
     let mut req_id = 1u64;
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut authenticated_at: Option<Instant> = None;
+    let mut rejected_snapshot = None;
     let mut cdp_unreachable_streak = 0u32;
 
     while Instant::now() < deadline {
@@ -543,17 +572,40 @@ fn open_login_window(
                         if t0.elapsed() >= Duration::from_millis(1500) {
                             let content = format_netscape_cookies(target, cookies);
 
+                            if rejected_snapshot.as_ref() == Some(&content) {
+                                std::thread::sleep(Duration::from_secs(1));
+                                continue;
+                            }
                             if let Some(parent) = out_path.parent() {
                                 std::fs::create_dir_all(parent)
                                     .map_err(|e| format!("Gagal membuat folder cookies: {}", e))?;
                             }
-                            std::fs::write(&out_path, content)
+                            std::fs::write(&out_path, &content)
                                 .map_err(|e| format!("Gagal menyimpan cookies.txt: {}", e))?;
+                            if target == LoginTarget::YouTubeMusic {
+                                let client = reqwest::Client::builder()
+                                    .timeout(Duration::from_secs(12))
+                                    .build().map_err(|e| e.to_string())?;
+                                let validation = crate::app::tokio_rt().block_on(
+                                    super::ytmusic::fetch_home_shelves(&client, &out_path)
+                                );
+                                match validation {
+                                    Ok(_) => {}
+                                    Err(reason) if reason == super::ytmusic::SESSION_REJECTED => {
+                                        // A stale cookie may still exist while the account picker is open.
+                                        rejected_snapshot = Some(content);
+                                        authenticated_at = None;
+                                        std::thread::sleep(Duration::from_secs(2));
+                                        continue;
+                                    }
+                                    Err(reason) => return Err(reason),
+                                }
+                            }
                             // Minta browser menutup seluruh jendela popup lewat CDP
                             let _ =
                                 ws_send_text(&mut ws, r#"{"id":99999,"method":"Browser.close"}"#);
-                            std::thread::sleep(Duration::from_millis(200));
                             drop(ws);
+                            guard.wait_for_shutdown();
                             drop(guard);
                             return Ok(out_path);
                         }
@@ -694,8 +746,8 @@ fn refresh_profile(
                                             &mut ws,
                                             r#"{"id":99999,"method":"Browser.close"}"#,
                                         );
-                                        std::thread::sleep(Duration::from_millis(150));
                                         drop(ws);
+                                        guard.wait_for_shutdown();
                                         drop(guard);
                                         return Ok(out_path);
                                     }
@@ -744,6 +796,17 @@ mod renewal_tests {
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "original");
         accept_renewal(stage(), &old, Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "refreshed");
+    }
+    #[test]
+    fn reuse_only_the_selected_managed_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("session-test");
+        let profile = dir.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let path = dir.join("youtube.txt");
+        assert_eq!(session_profile(&path, root.path()), Some(profile));
+        assert!(session_profile(&dir.join("manual.txt"), root.path()).is_none());
+        assert!(session_profile(&path, &dir).is_none());
     }
     #[test]
     fn scope() {

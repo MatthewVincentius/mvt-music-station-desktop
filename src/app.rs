@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-fn tokio_rt() -> &'static tokio::runtime::Runtime {
+pub(crate) fn tokio_rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -276,7 +276,7 @@ enum RepeatMode {
 }
 
 enum AppEvent {
-    HomeLoaded(u64, HomeData, bool, bool, bool),
+    HomeLoaded(u64, HomeData, bool, bool, bool, bool),
     SearchDone(Vec<Track>, Vec<Track>),
     YtmListLoaded(String, String, Vec<Track>),
     AudioReady { track: Track, path: PathBuf },
@@ -402,6 +402,7 @@ pub struct MvtApp {
     ytm_rejected: bool,
     spotify_recovery_attempted: bool,
     home_generation: u64,
+    session_retry: Option<std::time::Instant>,
     guide: guide::Guide,
     offline: Vec<Track>,
     download_dir: PathBuf,
@@ -635,6 +636,7 @@ impl MvtApp {
             ytm_rejected: false,
             spotify_recovery_attempted: false,
             home_generation: 0,
+            session_retry: None,
             guide: guide::Guide::default(),
             offline,
             download_dir,
@@ -821,6 +823,12 @@ impl MvtApp {
                         } else if !was_visible && app.home_loading && app.home_task.is_none() {
                             app.spawn_load_home();
                         }
+                        if live_active && !app.home_loading && !app.logging_in_ytm
+                            && app.session_retry.is_some_and(|at| std::time::Instant::now() >= at)
+                        {
+                            app.session_retry = None;
+                            app.spawn_load_home();
+                        }
                         if app.guide_tick(live_active) && live_active { cx.notify(); }
 
                         app.blink_tick = app.blink_tick.wrapping_add(1);
@@ -920,8 +928,11 @@ impl MvtApp {
         while let Ok(ev) = self.rx.try_recv() {
             dirty = true;
             match ev {
-                AppEvent::HomeLoaded(generation, data, ytm_ok, sp_ok, rejected) => {
+                AppEvent::HomeLoaded(generation, data, ytm_ok, sp_ok, rejected, retry) => {
                     if generation != self.home_generation { continue; }
+                    self.session_retry = if retry {
+                        self.session_retry.or_else(|| Some(std::time::Instant::now() + Duration::from_secs(300)))
+                    } else { None };
                     if rejected || ytm_ok { self.ytm_rejected = rejected; self.ytm_synced=ytm_ok; }
                     if ytm_ok { self.cookies_found=true; self.cookies_has_sapisid=true; }
                     if !self.spotify_recovery_attempted && self.sp_cookies_path.is_empty() && !sp_ok {
@@ -1022,7 +1033,7 @@ impl MvtApp {
                     }
                 }
                 AppEvent::CheckSession(path) => {
-                    if !self.home_loading && !self.logging_in_ytm && !self.ytm_rejected
+                    if !self.home_loading && !self.logging_in_ytm
                         && path==PathBuf::from(&self.cookies_path) && UI_VISIBLE.load(Ordering::Relaxed){
                         self.spawn_load_home();
                     }
@@ -1475,7 +1486,11 @@ impl MvtApp {
         if self.logging_in_ytm {
             return;
         }
+        self.session_retry = None;
         self.logging_in_ytm = true;
+        self.home_generation = self.home_generation.wrapping_add(1);
+        if let Some(task) = self.home_task.take() { task.abort(); }
+        self.home_loading = false;
         self.ytm_synced = false;
         self.set_toast(
             self.tr(
@@ -1485,8 +1500,9 @@ impl MvtApp {
             false,
         );
         let tx = self.tx.clone();
+        let current = PathBuf::from(&self.cookies_path);
         std::thread::spawn(move || {
-            let res = crate::backend::login_popup::login_youtube()
+            let res = crate::backend::login_popup::login_youtube(&current)
             .map(|p| p.to_string_lossy().to_string());
             let _ = tx.send(AppEvent::YtmLoginDone(res));
         });
@@ -1547,6 +1563,7 @@ impl MvtApp {
     }
 
     fn remove_yt_cookies(&mut self) {
+        self.session_retry = None;
         self.home_generation=self.home_generation.wrapping_add(1);
         if let Some(task)=self.home_task.take(){task.abort();}
         self.home_loading=false;
@@ -1662,6 +1679,7 @@ impl MvtApp {
             let mut sp_synced = false;
             let mut sync_errors: Vec<String> = Vec::new();
             let mut rejected = false;
+            let mut retry = false;
 
             use crate::backend::login_popup::{can_renew,renew_youtube};
             let cp=PathBuf::from(&cpath_str);
@@ -1669,18 +1687,29 @@ impl MvtApp {
             let has_sp = !sp_cpath_str.is_empty() && PathBuf::from(&sp_cpath_str).exists();
 
             if has_ytm {
-                let mut home=if cp.is_file(){ytmusic::fetch_home_shelves(&http,&cp).await}
+                let mut home=if cp.is_file() {ytmusic::fetch_home_shelves(&http,&cp).await}
                     else{Err(ytmusic::SESSION_REJECTED.into())};
                 if home.as_ref().err().is_some_and(|e|e==ytmusic::SESSION_REJECTED)
                     && can_renew(&cp) && UI_VISIBLE.load(Ordering::Relaxed){
                     let path=cp.clone();
-                    if let Ok(Ok(candidate))=tokio::task::spawn_blocking(move||renew_youtube(&path)).await{
+                    let renewal = tokio::task::spawn_blocking(move||renew_youtube(&path)).await;
+                    if let Ok(Ok(candidate)) = renewal {
                         if UI_VISIBLE.load(Ordering::Relaxed){
                             let checked=ytmusic::fetch_home_shelves(&http,&candidate).await;
                             home=crate::backend::login_popup::accept_renewal(candidate,&cp,checked);
                         }
+                    } else if let Ok(Err(reason)) = renewal {
+                        if reason == "Session refresh cooldown" || reason == "Session refresh busy" {
+                            retry = true;
+                            home = Err(if english {
+                                "YouTube Music will retry session refresh in five minutes."
+                            } else {
+                                "Pembaruan sesi YouTube Music akan dicoba lagi dalam lima menit."
+                            }.into());
+                        }
                     }
                 }
+
                 match home {
                     Ok(s) => {
                         shelves.extend(s);
@@ -1738,7 +1767,7 @@ impl MvtApp {
                 recent,
                 sync_message,
             };
-            let _ = tx.send(AppEvent::HomeLoaded(generation, data, ytm_synced, sp_synced, rejected));
+            let _ = tx.send(AppEvent::HomeLoaded(generation, data, ytm_synced, sp_synced, rejected, retry));
         }));
     }
 
@@ -2200,7 +2229,7 @@ impl MvtApp {
         let yt_key = self.yt_api_key.clone();
         let cp = self.cookies_path_opt();
         let session=PathBuf::from(&self.cookies_path);
-        let check_expiry=!self.home_loading && !self.logging_in_ytm && !self.ytm_rejected
+        let check_expiry=!self.home_loading && !self.logging_in_ytm
             && !self.cookies_path.is_empty() && UI_VISIBLE.load(Ordering::Relaxed);
 
         let local = offline::saved_path(&self.db.lock().unwrap(), &track.track_key);
