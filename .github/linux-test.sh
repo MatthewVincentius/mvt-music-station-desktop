@@ -37,20 +37,28 @@ for mode in tar appimage; do
     xdotool key alt+F10
     sleep 2
     import -window root evidence/$mode-home.png
-    xdotool mousemove 83 312 click 1
+    xdotool mousemove 170 477 click 1
     sleep 2
     import -window root evidence/$mode-offline.png
-    xdotool mousemove 449 163 click 1
-    sleep 5
+    xdotool mousemove 510 371 click 1
+    sleep 4
     import -window root evidence/$mode-play.png
     pactl list short sink-inputs || true
+    timeout 8 ffmpeg -v error -f pulse -i @DEFAULT_MONITOR@ -t 2 -y "$HOME/audio.wav" || true
+    ffmpeg -hide_banner -i "$HOME/audio.wav" -af volumedetect -f null - 2>&1 | grep volume || true
+    xdotool mousemove 755 825 click 1
+    sleep 2
+    import -window root evidence/$mode-paused.png
+    xdotool mousemove 180 724 click 1
+    sleep 2
+    import -window root evidence/$mode-settings.png
     ps -p "$pid" -o rss,pcpu,comm
     "$bin" >"evidence/$mode-second.log" 2>&1 &
     second=$!
     sleep 4
     echo "Visible windows:"
-    xwininfo -root -tree | head -20
-    kill "$second" || true
+    xdotool search --onlyvisible --name "MVT Music Station" | wc -l
+    kill -9 "$second" || true
     xdotool windowactivate "$wid" key alt+F4 || true
     sleep 2
     ps -p "$pid" -o rss,pcpu,comm || true
