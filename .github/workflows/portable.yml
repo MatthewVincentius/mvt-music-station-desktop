@@ -1,0 +1,49 @@
+name: Verify portable packages
+on:
+  push:
+    branches: [qa/linux-412]
+    paths: ['linux/package-portable.sh', 'linux/install.sh', '.github/workflows/portable.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-x86_64
+          path: dist/
+          run-id: 52800685461
+          github-token: ${{ github.token }}
+      - shell: bash
+        run: |
+          sudo apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 install --no-install-recommends -y dbus-daemon python3-dbus python3-gi libglib2.0-bin espeak-ng xauth sway grim jq xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb-xkb-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev
+          (cd dist && sha256sum -c SHA256SUMS)
+          dpkg-deb -x dist/*.deb unpacked
+          mkdir -p target/{release,whisper} evidence package
+          cp unpacked/usr/lib/mvt-music-station/mvt-music-station target/release/
+          cp unpacked/usr/lib/mvt-music-station/{whisper-cli,LICENSE-whisper.cpp} target/whisper/
+          bash linux/package-portable.sh 4.1.2
+          tar xf MVT*.tar.gz -C package
+          ./MVT*.AppImage --appimage-extract >/dev/null
+          for dir in package squashfs-root/usr/bin; do
+            cmp "$dir/mvt-music-station" target/release/mvt-music-station
+            "$dir/whisper-cli" --help
+          done
+          pulseaudio --start --exit-idle-time=-1
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x960x24' bash .github/linux-test.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-verified
+          path: |
+            MVT*.AppImage
+            MVT*.tar.gz
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-evidence
+          path: evidence/

@@ -16,13 +16,13 @@ if ! command -v yt-dlp >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; t
     echo "Mendeteksi dependency belum lengkap (yt-dlp / ffmpeg)."
     if command -v pacman >/dev/null 2>&1; then
         echo "Distro Arch/CachyOS terdeteksi. Menjalankan pacman..."
-        sudo pacman -S --needed --noconfirm yt-dlp ffmpeg alsa-lib libxkbcommon wayland vulkan-icd-loader zenity || true
+        sudo pacman -S --needed --noconfirm yt-dlp ffmpeg alsa-lib libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader zenity || true
     elif command -v dnf >/dev/null 2>&1; then
         echo "Distro Fedora/RHEL terdeteksi. Menjalankan dnf..."
-        sudo dnf install -y yt-dlp ffmpeg alsa-lib libxkbcommon wayland-client vulkan-loader zenity || true
+        sudo dnf install -y yt-dlp ffmpeg alsa-lib libxkbcommon libwayland-client libxkbcommon-x11 vulkan-loader zenity || true
     elif command -v apt-get >/dev/null 2>&1; then
         echo "Distro Debian/Ubuntu terdeteksi. Menjalankan apt..."
-        sudo apt-get update && sudo apt-get install -y yt-dlp ffmpeg libasound2t64 libxkbcommon0 libwayland-client0 libvulkan1 zenity || true
+        sudo apt-get update && sudo apt-get install -y yt-dlp ffmpeg libasound2t64 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libvulkan1 zenity || true
     elif command -v zypper >/dev/null 2>&1; then
         echo "Distro openSUSE terdeteksi. Menjalankan zypper..."
         sudo zypper install -y yt-dlp ffmpeg zenity || true
@@ -32,14 +32,16 @@ if ! command -v yt-dlp >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; t
 fi
 
 # 2. Salin binary & assets
-rm -rf "${INSTALL_DIR}"
+
 mkdir -p "${INSTALL_DIR}" "${HOME}/.local/bin" \
          "${HOME}/.local/share/applications" \
          "${HOME}/.local/share/icons/hicolor/256x256/apps"
 
 cp "${SCRIPT_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
 chmod +x "${INSTALL_DIR}/${BIN_NAME}"
-cp -r "${SCRIPT_DIR}/assets" "${INSTALL_DIR}/assets"
+install -m755 "${SCRIPT_DIR}/whisper-cli" "${INSTALL_DIR}/whisper-cli"
+install -m644 "${SCRIPT_DIR}/LICENSE-whisper.cpp" "${INSTALL_DIR}/LICENSE-whisper.cpp"
+cp -r "${SCRIPT_DIR}/assets" "${INSTALL_DIR}/"
 
 # 3. Symlink command ke ~/.local/bin
 ln -sf "${INSTALL_DIR}/${BIN_NAME}" "${BIN_LINK}"
