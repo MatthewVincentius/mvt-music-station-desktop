@@ -15,7 +15,16 @@ case "$1" in
     apt-get install -y --no-install-recommends /dist/*.deb fonts-dejavu-core mesa-vulkan-drivers
     ;;
   fedora)
-    dnf -y --setopt=install_weak_deps=False install /dist/*.rpm dejavu-sans-fonts mesa-vulkan-drivers
+    if [ "${2:-}" = nobara ]; then
+      # Prefer the ISO multimedia stack. No package replacement on the live system.
+      if rpm -q --whatprovides /usr/bin/ffmpeg && rpm -q mesa-vulkan-drivers; then
+        dnf -y --disablerepo='*' install /dist/*.rpm
+      else
+        dnf -y --setopt=install_weak_deps=False install /dist/*.rpm mesa-vulkan-drivers
+      fi
+    else
+      dnf -y --setopt=install_weak_deps=False install /dist/*.rpm dejavu-sans-fonts mesa-vulkan-drivers
+    fi
     ;;
   arch)
     if [ -z "${2:-}" ]; then pacman -Syu --noconfirm --needed ttf-dejavu vulkan-swrast; else
