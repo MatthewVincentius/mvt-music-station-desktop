@@ -233,6 +233,67 @@ impl Drop for Scratch {
     }
 }
 
+struct KanaSegment {
+    start: f64,
+    end: f64,
+    kana: String,
+    confidence: f64,
+}
+
+fn phonetic_segment(seg: &serde_json::Value, base: f64) -> Option<KanaSegment> {
+    let kana = seg["text"].as_str()?.trim();
+    if kana.is_empty()
+        || !kana
+            .chars()
+            .all(|c| matches!(c, 'ぁ'..='ヿ' | '。' | '、' | ' '))
+    {
+        return None;
+    }
+    let start = seg["offsets"]["from"].as_f64()? / 1000.;
+    let end = seg["offsets"]["to"].as_f64()? / 1000.;
+    if !(0.0..end).contains(&start) || end > 10.1 {
+        return None;
+    }
+    let confidence = seg["tokens"]
+        .as_array()?
+        .iter()
+        .filter(|t| !t["text"].as_str().unwrap_or("").starts_with("[_"))
+        .map(|t| t["p"].as_f64().unwrap_or_default())
+        .reduce(f64::min)?;
+    Some(KanaSegment {
+        start: base + start,
+        end: base + end,
+        kana: kana.to_owned(),
+        confidence,
+    })
+}
+
+fn validate_readings(lines: &mut [LyricLine], kana: &[KanaSegment]) {
+    for i in 0..lines.len() {
+        let next = lines.get(i + 1).and_then(|l| l.time_sec);
+        let line = &mut lines[i];
+        let Some(start) = line.time_sec else { continue };
+        if line.display.is_some() || !lyrics::readings::ambiguous(&line.text) {
+            continue;
+        }
+        let end = line.end_sec.or(next).unwrap_or(start + 6.).min(start + 9.);
+        let first = kana.partition_point(|seg| seg.start < start - 0.25);
+        let mut transcript = String::new();
+        let mut confidence = 1.0_f64;
+        for fragment in kana[first..].iter().take_while(|s| s.start < end) {
+            if fragment.end > end + 0.25 || transcript.len() > 900 {
+                transcript.clear();
+                break;
+            }
+            confidence = confidence.min(fragment.confidence);
+            transcript.push_str(&fragment.kana);
+        }
+        if !transcript.is_empty() {
+            lyrics::readings::confirm(line, &transcript, confidence);
+        }
+    }
+}
+
 pub fn analyze(
     path: PathBuf,
     duration: f64,
@@ -258,6 +319,7 @@ pub fn analyze(
         lang = "ja";
     }
 
+    let mut kana = Vec::new();
     let mut heard = vec![];
     let mut live = live::Recording::default();
     for start in (0..duration.ceil() as usize).step_by(10) {
@@ -295,6 +357,11 @@ pub fn analyze(
         let v = whisper_json(&raw)?;
         live.capture(&v, start as f64);
         for seg in v["transcription"].as_array().ok_or("AI JSON")? {
+            if lang == "ja" {
+                if let Some(cue) = phonetic_segment(seg, start as f64) {
+                    kana.push(cue);
+                }
+            }
             for token in seg["tokens"].as_array().into_iter().flatten() {
                 let text = token["text"].as_str().unwrap_or("");
                 let Some(ms) = token["offsets"]["from"].as_f64() else {
@@ -332,6 +399,10 @@ pub fn analyze(
         data.lines = live.sync(&data.lines, &stop)?;
     } else {
         align(&mut data.lines, &heard)?;
+    }
+    if lang == "ja" {
+        kana.sort_by(|a,b| a.start.total_cmp(&b.start));
+        validate_readings(&mut data.lines, &kana);
     }
     data.synced = true;
     if data.source != "Tersimpan" {
@@ -462,6 +533,47 @@ fn align(lines: &mut [LyricLine], heard: &[(char, f64)]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn kana_alignment_is_bounded_by_the_active_cue() {
+        let data = serde_json::json!({"text":"このときを", "offsets":{"from":1000,"to":2400}, "tokens":[{"text":"このときを","p":0.96}]});
+        let mut lines =
+            lyrics::parse_synced_lrc("[00:01.00]この時間を\n[00:04.00]この時間を", false);
+        let frag = phonetic_segment(&data, 0.).unwrap();
+        validate_readings(&mut lines, &[frag]);
+        let display = lyrics::latin(&lines);
+        assert!(display[0].contains("toki"));
+        assert!(display[1].contains("jikan"));
+        assert_eq!(lines[0].text, "この時間を");
+    }
+
+    #[test]
+    #[ignore = "Requires MVT_LOCAL_CUES from an authorized local library"]
+    fn local_reading_batch() {
+        let cases: Vec<(LyricLine, Vec<serde_json::Value>)> =
+            serde_json::from_slice(&fs::read(std::env::var("MVT_LOCAL_CUES").unwrap()).unwrap())
+                .unwrap();
+        let mut counts = [0usize; 4];
+        for (mut line, segments) in cases {
+            let start = line.time_sec.unwrap();
+            let original = line.clone();
+            let kana: Vec<_> = segments
+                .iter()
+                .filter_map(|s| phonetic_segment(s, start))
+                .collect();
+            validate_readings(std::slice::from_mut(&mut line), &kana);
+            counts[0] += 1;
+            counts[1] += usize::from(original.display.is_some());
+            counts[2] += usize::from(!kana.is_empty());
+            counts[3] += usize::from(line.phonetic.is_some());
+            assert_eq!(line.display, original.display);
+            assert_eq!(line.text, original.text);
+            assert_eq!(line.time_sec, original.time_sec);
+            assert_eq!(line.end_sec, original.end_sec);
+            assert!(!lyrics::latin(&[line])[0].is_empty());
+        }
+        println!("cues/manual/kana/confirmed: {counts:?}");
+    }
+
+    #[test]
     #[ignore = "Requires MVT_TEST_WAV, FFmpeg and model download in isolated APPDATA"]
     fn local_model() {
         let rt = tokio_rt();
@@ -477,6 +589,7 @@ mod tests {
             ]
             .into_iter()
             .map(|s| LyricLine {
+                phonetic: None,
                 display: None,
                 text: s.into(),
                 time_sec: None,
@@ -516,6 +629,7 @@ mod tests {
         let mut lines: Vec<_> = ["moon above", "my heart", "morning light", "moon above"]
             .iter()
             .map(|s| LyricLine {
+                phonetic: None,
                 display: None,
                 text: s.to_string(),
                 time_sec: None,

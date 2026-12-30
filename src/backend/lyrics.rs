@@ -1,3 +1,4 @@
+pub(crate) mod readings;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
@@ -9,6 +10,8 @@ pub struct LyricLine {
     /// Optional edited transliteration. Keep the original script for speech matching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) phonetic: Option<readings::Evidence>,
     pub time_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_sec: Option<f64>,
@@ -67,6 +70,10 @@ pub fn is_latin_lyrics(text: &str) -> bool {
 
 /// Konversi otomatis baris Kanji/Hiragana/Katakana menjadi Romaji dengan kakasi.
 pub(crate) fn to_romaji_line(text: &str) -> String {
+    romaji_in_context(text, "", "")
+}
+
+fn romaji_in_context(text: &str, prev: &str, next: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -109,15 +116,11 @@ pub(crate) fn to_romaji_line(text: &str) -> String {
             .replace("一日中", " ichinichijuu ")
             .replace("一日一日", " ichinichi ichinichi ");
     }
-    // Standalone day after an adjective or demonstrative, excluding date compounds.
-    static STANDALONE_DAY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(な|この|その|あの|どの|こんな|そんな|あんな|どんな)日(だ|で|に|は|が|も|を|の|から|まで|$)").unwrap()
-    });
-    let reading = STANDALONE_DAY.replace_all(&reading, "$1 hi $2 ");
+    let reading = readings::contextual(&reading, prev, next);
     // Handle compound particles before Kakasi merges the surrounding kana.
     // Limit bare topic markers to pronouns to keep words like haha intact.
     static TOPIC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(僕|私|俺|君|彼|彼女|僕ら|私たち|みんな|これ|それ|あれ|きみ|ぼく|わたし) *は")
+        Regex::new(r"(僕|私|俺|君|彼|彼女|僕ら|私たち|みんな|これ|それ|あれ|きみ|ぼく|わたし| toki| hi) *は")
             .unwrap()
     });
     let reading = TOPIC
@@ -406,6 +409,7 @@ pub fn parse_synced_lrc(raw: &str, romaji_convert: bool) -> Vec<LyricLine> {
                 raw_text.to_string()
             };
             lines.push(LyricLine {
+                phonetic: None,
                 display: None,
                 end_sec: None,
                 time_sec: Some(min * 60.0 + sec + frac),
@@ -424,6 +428,7 @@ fn parse_plain_lyrics(raw: &str, romaji_convert: bool) -> Vec<LyricLine> {
         if t.is_empty() {
             if !prev_empty {
                 lines.push(LyricLine {
+                    phonetic: None,
                     display: None,
                     end_sec: None,
                     time_sec: None,
@@ -438,6 +443,7 @@ fn parse_plain_lyrics(raw: &str, romaji_convert: bool) -> Vec<LyricLine> {
                 t.to_string()
             };
             lines.push(LyricLine {
+                phonetic: None,
                 display: None,
                 end_sec: None,
                 time_sec: None,
@@ -640,6 +646,7 @@ pub async fn fetch_lyrics(
                     // An explicit separator also works when the second intro is longer.
                     if !lines.is_empty() {
                         lines.push(LyricLine {
+                            phonetic: None,
                             display: None,
                             text: String::new(),
                             time_sec: None,
@@ -716,6 +723,7 @@ pub fn video_cues(raw: &[u8], duration: f64) -> Option<LyricsResult> {
             .filter(|&ms| ms > 0)
             .map(|ms| start + ms as f64 / 1000.);
         lines.push(LyricLine {
+            phonetic: None,
             display: None,
             time_sec: Some(start),
             end_sec,
@@ -815,6 +823,11 @@ pub fn latin(lines: &[LyricLine]) -> Vec<String> {
             if let Some(text) = &l.display {
                 return text.clone();
             }
+            if jp {
+                if let Some(reading) = readings::validated(l) {
+                    return reading;
+                }
+            }
             // The same kanji can be sung as ashita or asu. Match the lyric
             // context so that other recordings keep their default reading.
             if l.text.trim() == "明日にならない" && index > 0
@@ -823,7 +836,14 @@ pub fn latin(lines: &[LyricLine]) -> Vec<String> {
                 return "asu ni naranai".to_string();
             }
             let s = if jp {
-                to_romaji_line(&l.text)
+                let neighbour = |i: usize| {
+                    lines.get(i).filter(|x| {
+                        x.time_sec.zip(l.time_sec).is_none_or(|(a, b)| (a - b).abs() < 8.)
+                    }).map_or("", |x| x.text.trim())
+                };
+                let prev = index.checked_sub(1).map_or("", neighbour);
+                let next = neighbour(index + 1);
+                romaji_in_context(&l.text, prev, next)
             } else {
                 l.text.clone()
             };
@@ -854,7 +874,7 @@ mod tests {
         assert_eq!(to_romaji_line("さよならって言葉でこんなに胸を裂いて"),
             "sayonara tte kotoba de konna ni mune wo saite");
         let line = |text: &str| LyricLine {
-            text: text.into(), display: None, time_sec: None, end_sec: None,
+            text: text.into(), phonetic: None, display: None, time_sec: None, end_sec: None,
         };
         let mut lines = [line("日々を描いていたのに"), line("明日にならない")];
         assert_eq!(latin(&lines)[1], "asu ni naranai");

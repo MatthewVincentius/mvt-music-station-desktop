@@ -541,6 +541,7 @@ mod tests {
         {
             let t = i as f64 * 3.;
             lines.push(LyricLine {
+                phonetic: None,
                 display: None,
                 text: text.to_string(),
                 time_sec: Some(t),

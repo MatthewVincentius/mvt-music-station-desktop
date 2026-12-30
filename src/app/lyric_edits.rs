@@ -160,6 +160,20 @@ mod tests {
         MvtApp::custom_lyrics_result(s)
     }
     #[test]
+    fn contextual_lrc_editor_reload_and_highlight() {
+        let song = draft("[00:02.50]その時は\n[00:06.00]あの日の空");
+        let latin = lyrics::latin(&song.lines);
+        assert_eq!(latin[0], "sono toki wa");
+        assert!(latin[1].starts_with("ano hi no"));
+        let edited = apply(&song, draft("sono toki wa\nano hi no sora!"), false, false).unwrap();
+        let loaded: LyricsResult = serde_json::from_slice(&serde_json::to_vec(&edited).unwrap()).unwrap();
+        assert_eq!(loaded.lines[1].text, song.lines[1].text);
+        assert_eq!(lyrics::active_line(&loaded, 2.6), Some(0));
+        assert_eq!(lyrics::active_line(&loaded, 6.1), Some(1));
+        assert_eq!(lyrics::latin(&loaded.lines)[1], "ano hi no sora!");
+    }
+
+    #[test]
     fn preserves_highlight_after_edit_and_reload() {
         let mut song = draft("[00:02.50]watashi ha\n[00:06.00]second line");
         song.source = "Whisper".into();

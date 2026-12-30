@@ -2034,6 +2034,7 @@ impl MvtApp {
         let lines = normalized
             .lines()
             .map(|l| lyrics::LyricLine {
+                phonetic: None,
                 display: None,
                 end_sec: None,
                 time_sec: None,
