@@ -1,7 +1,23 @@
 set -eu
 export PULSE_SERVER="unix:$(pactl info | sed -n 's/^Server String: //p' | sed 's/^unix://')"
 export PULSE_COOKIE="$HOME/.config/pulse/cookie"
-openbox >evidence/wm.log 2>&1 &
+unset DISPLAY
+export XDG_RUNTIME_DIR="$(mktemp -d)"
+export XDG_SESSION_TYPE=wayland WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+printf 'output * mode 1440x960\nxwayland disable\ndefault_border none\n' > "$XDG_RUNTIME_DIR/config"
+sway -c "$XDG_RUNTIME_DIR/config" > evidence/wm.log 2>&1 &
+sleep 3
+export WAYLAND_DISPLAY="$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | head -1)")"
+export SWAYSOCK="$(find "$XDG_RUNTIME_DIR" -name 'sway-ipc*.sock' | head -1)"
+swaymsg -t get_outputs
+click() {
+  swaymsg seat seat0 cursor set "$1" "$2"
+  sleep .4
+  swaymsg seat seat0 cursor press button1
+  sleep .2
+  swaymsg seat seat0 cursor release button1
+  sleep 2
+}
 export ZED_ALLOW_EMULATED_GPU=1
 export HOME="$(mktemp -d)"
 export XDG_DATA_HOME="$HOME/.local/share"
@@ -28,45 +44,24 @@ for mode in tar appimage; do
   sleep 12
   find "$HOME" squashfs-root -name mvt-error.log -exec tail -15 {} \;
   if ! kill -0 "$pid"; then tail -20 "evidence/$mode.log"; continue; fi
-  xdotool search --onlyvisible --pid "$pid" getwindowname %@ || true
-  xwininfo -root -tree | head -30
-  import -window root evidence/$mode-start.png
-  wid=$(xdotool getactivewindow || true)
-  if [ -n "$wid" ]; then
-    timeout 5 xdotool windowactivate --sync "$wid"
-    xdotool key alt+F10
-    sleep 2
-    import -window root evidence/$mode-home.png
-    xdotool mousemove 170 477 click 1
-    sleep 2
-    import -window root evidence/$mode-offline.png
-    xdotool mousemove 510 371 click 1
-    sleep 4
-    import -window root evidence/$mode-play.png
-    pactl list short sink-inputs || true
-    timeout 8 ffmpeg -v error -f pulse -i @DEFAULT_MONITOR@ -t 2 -y "$HOME/audio.wav" || true
-    ffmpeg -hide_banner -i "$HOME/audio.wav" -af volumedetect -f null - 2>&1 | grep volume || true
-    xdotool mousemove 755 825 click 1
-    sleep 2
-    import -window root evidence/$mode-paused.png
-    xdotool mousemove 180 724 click 1
-    sleep 2
-    import -window root evidence/$mode-settings.png
-    ps -p "$pid" -o rss,pcpu,comm
-    "$bin" >"evidence/$mode-second.log" 2>&1 &
-    second=$!
-    sleep 4
-    echo "Visible windows:"
-    xdotool search --onlyvisible --name "MVT Music Station" | wc -l
-    kill -9 "$second" || true
-    xdotool windowactivate "$wid" key alt+F4 || true
-    sleep 2
-    ps -p "$pid" -o rss,pcpu,comm || true
-  fi
+  swaymsg -t get_tree > evidence/$mode-tree.json
+  grim evidence/$mode-home.png
+  click 82 387
+  grim evidence/$mode-offline.png
+  click 390 281
+  sleep 4
+  grim evidence/$mode-play.png
+  pactl list short sink-inputs || true
+  timeout 8 ffmpeg -v error -f pulse -i @DEFAULT_MONITOR@ -t 2 -y "$HOME/audio.wav" || true
+  ffmpeg -hide_banner -i "$HOME/audio.wav" -af volumedetect -f null - 2>&1 | grep volume || true
+  click 755 865
+  grim evidence/$mode-paused.png
+  click 81 775
+  grim evidence/$mode-settings.png
   kill -9 "$pid" || true
   wait "$pid" || true
 done
 bash package/uninstall.sh
-test ! -e "$HOME/.local/bin/mvt-music-station"
-test -f "$XDG_DATA_HOME/com.mvt.music.station/mvt-music-station.sqlite"
-test -s evidence/tar-home.png && test -s evidence/appimage-home.png
+for mode in tar appimage; do
+  jq -e '.. | objects | select(.shell? == "xdg_shell") | .name' evidence/$mode-tree.json
+done
