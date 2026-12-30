@@ -85,12 +85,15 @@ pub(crate) fn to_romaji_line(text: &str) -> String {
     let mut chars = sung.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{541b}'
-            && reading.chars().last().is_none_or(|p| !p.is_alphanumeric())
+            && reading.chars().last().is_none_or(|p| {
+                !p.is_alphanumeric()
+                    || "\u{3068}\u{3082}\u{304c}\u{3092}\u{306e}\u{306b}\u{306f}".contains(p)
+            })
             && chars.peek().is_none_or(|p| {
                 "\u{304c}\u{306f}\u{3092}\u{306e}\u{306b}\u{3068}\u{3078}\u{3082}".contains(*p)
             })
         {
-            reading.push_str("\u{304d}\u{307f} ");
+            reading.push_str(" \u{304d}\u{307f} ");
         } else {
             reading.push(c)
         }
@@ -106,11 +109,23 @@ pub(crate) fn to_romaji_line(text: &str) -> String {
             .replace("一日中", " ichinichijuu ")
             .replace("一日一日", " ichinichi ichinichi ");
     }
+    // Handle compound particles before Kakasi merges the surrounding kana.
+    // Limit bare topic markers to pronouns to keep words like haha intact.
+    static TOPIC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(僕|私|俺|君|彼|彼女|僕ら|私たち|みんな|これ|それ|あれ|きみ|ぼく|わたし) *は")
+            .unwrap()
+    });
+    let reading = TOPIC
+        .replace_all(&reading, "${1} wa ")
+        .replace("とでは", " to de wa ");
     // Kakasi groups consecutive hiragana. Tokenize long runs before conversion
     // while preserving kanji compounds and the user's Latin display overrides.
-    static RUN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\p{Hiragana}{5,}").unwrap());
+    static RUN: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\p{Hiragana}{5,}").unwrap());
     let spaced = RUN.replace_all(&reading, |c: &regex::Captures| {
-        tiniestsegmenter::tokenize(&c[0]).join(" ")
+        tiniestsegmenter::tokenize(&c[0])
+            .join(" ")
+            .replace("っ ", "っ")
     });
     let converted = kakasi::convert(&spaced).romaji;
     // Rapikan spasi ganda dan tanda baca
@@ -813,8 +828,23 @@ pub fn latin(lines: &[LyricLine]) -> Vec<String> {
 mod tests {
     use super::*;
     #[test]
+    fn japanese_pronoun_and_topic() {
+        assert_eq!(to_romaji_line("君は"), "kimi wa");
+        assert_eq!(
+            to_romaji_line("僕と君とでは何が違う?"),
+            "boku to kimi to de wa nani ga chigau?"
+        );
+        assert_eq!(to_romaji_line("僕は"), "boku wa");
+        assert!(to_romaji_line("田中君は").contains("kun wa"));
+        assert_eq!(to_romaji_line("わかってる"), "wakatteru");
+    }
+
+    #[test]
     fn kana_spacing() {
-        assert_eq!(to_romaji_line("みんなもそうならいいな"), "minna mo sou nara ii na");
+        assert_eq!(
+            to_romaji_line("みんなもそうならいいな"),
+            "minna mo sou nara ii na"
+        );
     }
     #[test]
     fn sung_reading_overrides_kanji() {
