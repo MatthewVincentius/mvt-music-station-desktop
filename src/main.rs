@@ -64,7 +64,7 @@ fn main() {
                     });
                     #[cfg(target_os = "linux")]
                     return cx.new(|cx| {
-                        cx.observe_window_visibility(window, |_, visible, _| {
+                        cx.observe_window_visibility(window, |_, visible, _, _| {
                             linux::VISIBLE.store(visible.is_visible(), std::sync::atomic::Ordering::Relaxed);
                         }).detach();
                         MvtApp::new(cx)
