@@ -43,3 +43,69 @@ jobs:
           name: linux-results
           path: evidence
           retention-days: 3
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get -o Acquire::Retries=1 update -qq
+          sudo apt-get install -y --no-install-recommends rpm zstd libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb-xkb-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: |
+          CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked
+          bash linux/package-native.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-x86_64
+          path: dist/
+  distro:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - family: arch
+            image: archlinux:base
+          - family: ubuntu
+            image: ubuntu:24.04
+          - family: fedora
+            image: fedora:latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-x86_64
+          path: dist/
+      - run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends sway grim jq
+          unset DISPLAY
+          export XDG_RUNTIME_DIR="$(mktemp -d)" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+          printf 'output * mode 1440x960\nxwayland disable\ndefault_border none\n' > "$XDG_RUNTIME_DIR/config"
+          sway -c "$XDG_RUNTIME_DIR/config" >wm.log 2>&1 &
+          sleep 3
+          export WAYLAND_DISPLAY="$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | head -1)")"
+          export SWAYSOCK="$(find "$XDG_RUNTIME_DIR" -name 'sway-ipc*.sock' | head -1)"
+          mkdir -p /tmp/mvt-wl
+          ln "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" /tmp/mvt-wl/mvt-test
+          docker run -d --name qa -v "$PWD/dist:/dist:ro" -v "$PWD/.github/verify-native.sh:/check:ro" -v /tmp/mvt-wl:/tmp/mvt-wl:ro ${{ matrix.image }} bash /check ${{ matrix.family }}
+          for n in {1..240}; do
+            docker exec qa test -e /tmp/qa-home/ready && break
+            if [ "$(docker inspect -f '{{.State.Running}}' qa)" = false ]; then docker logs --tail 40 qa; exit 1; fi
+            sleep 2
+          done
+          swaymsg -t get_tree | jq -e '.. | objects | select(.shell? == "xdg_shell" and .name == "MVT Music Station")'
+          grim desktop.png
+          test "$(docker wait qa)" = 0
+      - if: failure()
+        run: docker logs --tail 40 qa || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wayland-${{ matrix.family }}
+          path: desktop.png

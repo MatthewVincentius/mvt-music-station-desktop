@@ -49,7 +49,7 @@ for mode in tar appimage; do
   DISPLAY="$HOST_DISPLAY" xwininfo -root -tree | head -12
   click 82 387
   grim evidence/$mode-offline.png
-  click 430 207
+  click 430 173
   sleep 4
   grim evidence/$mode-play.png
   pactl list short sink-inputs || true

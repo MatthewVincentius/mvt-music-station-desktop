@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  ubuntu)
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -qq update
+    apt-get install -y --no-install-recommends /dist/*.deb fonts-dejavu-core mesa-vulkan-drivers
+    ;;
+  fedora)
+    dnf -y --setopt=install_weak_deps=False install /dist/*.rpm dejavu-sans-fonts mesa-vulkan-drivers
+    ;;
+  arch)
+    pacman -Syu --noconfirm --needed ttf-dejavu vulkan-swrast
+    pacman -U --noconfirm /dist/*.pkg.tar.zst
+    ;;
+esac
+command -v mvt-music-station
+ldd /usr/bin/mvt-music-station | tee /tmp/linked
+! grep -q 'not found' /tmp/linked || exit 1
+test -f /usr/share/applications/mvt-music-station.desktop
+export HOME=/tmp/qa-home XDG_RUNTIME_DIR=/tmp/mvt-wl WAYLAND_DISPLAY=mvt-test XDG_SESSION_TYPE=wayland
+unset DISPLAY
+mkdir -p "$HOME"
+mvt-music-station >/tmp/qa.log 2>&1 &
+pid=$!
+sleep 10
+kill -0 "$pid" || { tail -30 /tmp/qa.log; exit 1; }
+touch "$HOME/ready"
+sleep 10
+kill -9 "$pid"
+case "$1" in
+  ubuntu) dpkg -r mvt-music-station ;;
+  fedora) rpm -e mvt-music-station ;;
+  arch) pacman -R --noconfirm mvt-music-station ;;
+esac
+test ! -e /usr/bin/mvt-music-station
