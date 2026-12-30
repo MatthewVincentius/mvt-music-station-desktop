@@ -1,10 +1,12 @@
 name: Linux release verification
 on:
+  workflow_dispatch:
   push:
     branches: [qa/linux-412]
     paths: ['src/**', 'linux/package-native.sh', 'linux/build-whisper.sh', 'Cargo.*', '.github/linux-test.sh']
 permissions:
   contents: read
+  actions: read
 jobs:
   runtime:
     runs-on: ubuntu-24.04
@@ -120,3 +122,10 @@ jobs:
         with:
           name: wayland-${{ matrix.family }}
           path: desktop.png
+  portable:
+    needs: native
+    uses: ./.github/workflows/portable.yml
+  live:
+    if: github.event_name == 'workflow_dispatch'
+    needs: native
+    uses: ./.github/workflows/live.yml

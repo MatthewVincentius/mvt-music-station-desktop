@@ -28,6 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            rpm zstd \
             build-essential \
             pkg-config \
             libasound2-dev \
@@ -56,6 +57,8 @@ jobs:
         run: |
           cargo build --release --locked
           bash linux/build-whisper.sh
+          bash linux/package-native.sh
+          cp dist/*.{rpm,deb,pkg.tar.zst} .
 
       - name: Package AppImage & tar.gz (Universal Linux)
         run: |
@@ -67,6 +70,9 @@ jobs:
           path: |
             MVT-Music-Station-*-x86_64.AppImage
             MVT-Music-Station-*-linux-x86_64.tar.gz
+            *.deb
+            *.rpm
+            *.pkg.tar.zst
 
   build-windows:
     runs-on: windows-latest

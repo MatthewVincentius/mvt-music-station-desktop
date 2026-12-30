@@ -1,8 +1,12 @@
 name: Verify portable packages
 on:
-  push:
-    branches: [qa/linux-412]
-    paths: ['linux/package-portable.sh', 'linux/install.sh', '.github/workflows/portable.yml']
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      native_run:
+        description: 'Successful Linux release verification run with the native-x86_64 artifact'
+        required: true
+        type: string
 permissions:
   contents: read
   actions: read
@@ -16,7 +20,7 @@ jobs:
         with:
           name: native-x86_64
           path: dist/
-          run-id: 52800685461
+          run-id: ${{ inputs.native_run || github.run_id }}
           github-token: ${{ github.token }}
       - shell: bash
         run: |
@@ -27,7 +31,7 @@ jobs:
           mkdir -p target/{release,whisper} evidence package
           cp unpacked/usr/lib/mvt-music-station/mvt-music-station target/release/
           cp unpacked/usr/lib/mvt-music-station/{whisper-cli,LICENSE-whisper.cpp} target/whisper/
-          bash linux/package-portable.sh 4.1.2
+          bash linux/package-portable.sh "$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
           tar xf MVT*.tar.gz -C package
           ./MVT*.AppImage --appimage-extract >/dev/null
           for dir in package squashfs-root/usr/bin; do
