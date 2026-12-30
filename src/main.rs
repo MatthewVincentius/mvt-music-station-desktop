@@ -8,6 +8,8 @@ pub mod images;
 pub mod logger;
 pub mod theme;
 pub mod tray;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 mod startup;
 pub mod ytdlp;
@@ -25,10 +27,19 @@ fn main() {
     let Some(_instance) = tray::claim_instance() else {
         return;
     };
+    #[cfg(target_os = "linux")]
+    let _instance = match linux::claim() {
+        Ok(None) => return,
+        Ok(guard) => guard,
+        Err(err) => {
+            logger::log_info("APP", &format!("Linux single instance unavailable: {err}"));
+            None
+        }
+    };
     logger::log_info("APP", "MVT Music Station started");
     application()
         .with_assets(AppAssets)
-        .with_quit_mode(QuitMode::Explicit)
+        .with_quit_mode(if cfg!(target_os = "linux") { QuitMode::LastWindowClosed } else { QuitMode::Explicit })
         .run(|cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
             cx.open_window(
@@ -51,6 +62,14 @@ fn main() {
                             false
                         }
                     });
+                    #[cfg(target_os = "linux")]
+                    return cx.new(|cx| {
+                        cx.observe_window_visibility(window, |_, visible, _| {
+                            linux::VISIBLE.store(visible.is_visible(), std::sync::atomic::Ordering::Relaxed);
+                        }).detach();
+                        MvtApp::new(cx)
+                    });
+                    #[cfg(not(target_os = "linux"))]
                     cx.new(MvtApp::new)
                 },
             )

@@ -810,6 +810,8 @@ impl MvtApp {
             let mut next_scroll_fast = false;
             let mut next_win_active = crate::tray::is_main_window_active();
             let keep_going = cx.update(|cx| {
+                #[cfg(target_os = "linux")]
+                crate::linux::poll(cx);
                 if let Some(entity) = this.upgrade() {
                     entity.update(cx, |app, cx| {
                         let live_active = crate::tray::is_main_window_active();
@@ -9920,6 +9922,9 @@ impl Render for MvtApp {
                             .justify_center()
                             .hover(|s| s.bg(rgba(0xffffff1a)))
                             .on_click(cx.listener(|_, _, window, cx| {
+                                #[cfg(target_os = "linux")]
+                                window.zoom_window();
+                                #[cfg(not(target_os = "linux"))]
                                 crate::tray::toggle_maximize_main_window();
                                 window.refresh();
                                 cx.notify();
@@ -9962,7 +9967,10 @@ impl Render for MvtApp {
                             .text_color(t.text_muted)
                             .pb(px(2.0))
                             .hover(|s| s.bg(rgb(0xe11d48)).text_color(rgb(0xffffff)))
-                            .on_click(cx.listener(|_, _, _, _| {
+                            .on_click(cx.listener(|_, _, _window, _| {
+                                #[cfg(target_os = "linux")]
+                                _window.remove_window();
+                                #[cfg(not(target_os = "linux"))]
                                 crate::tray::hide_main_window();
                             }))
                             .child("\u{00D7}"),

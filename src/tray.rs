@@ -916,7 +916,12 @@ pub fn hide_main_window() {}
 #[cfg(not(target_os = "windows"))]
 pub fn toggle_maximize_main_window() {}
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn is_main_window_active() -> bool {
+    crate::linux::visible()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub fn is_main_window_active() -> bool {
     true
 }
