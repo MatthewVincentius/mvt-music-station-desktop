@@ -90,6 +90,10 @@ pub fn find_ffmpeg_path() -> Option<PathBuf> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if PathBuf::from("/usr/bin/ffmpeg").is_file() {
+        return Some(PathBuf::from("/usr/bin/ffmpeg"));
+    }
     // Cek di PATH lewat where.exe (Windows) atau which (Linux)
     #[cfg(target_os = "windows")]
     let mut cmd = {

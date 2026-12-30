@@ -9,6 +9,8 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p dist
 root="$stage/root"
+install -Dm755 target/whisper/whisper-cli "$root/usr/lib/$name/whisper-cli"
+install -Dm644 target/whisper/LICENSE-whisper.cpp "$root/usr/lib/$name/LICENSE-whisper.cpp"
 install -Dm755 "$bin" "$root/usr/lib/$name/$name"
 install -Dm644 assets/mvt-logo.png "$root/usr/lib/$name/assets/mvt-logo.png"
 install -Dm644 assets/mvt-icon.png "$root/usr/lib/$name/assets/mvt-icon.png"

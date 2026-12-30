@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 install --no-install-recommends -y xauth sway grim jq xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb-xkb-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=15 install --no-install-recommends -y espeak-ng xauth sway grim jq xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb-xkb-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -37,6 +37,15 @@ jobs:
           cp target/debug/mvt-music-station squashfs-root/usr/bin/mvt-music-station
           pulseaudio --start --exit-idle-time=-1
           xvfb-run -a -s '-screen 0 1440x960x24' bash .github/linux-test.sh
+      - name: Local AI alignment with synthetic speech
+        run: |
+          bash linux/build-whisper.sh
+          cp target/whisper/whisper-cli target/debug/deps/
+          espeak-ng -v en-us -s 150 -w speech.wav "I see the moon above the trees. I hear the waves beyond the sea. The morning light will set me free."
+          ffmpeg -v error -i speech.wav -af adelay=1500:all=1 -ar 16000 -ac 1 test.wav
+          export XDG_DATA_HOME="$RUNNER_TEMP/ai"
+          export MVT_TEST_WAV="$PWD/test.wav"
+          CARGO_PROFILE_DEV_DEBUG=0 cargo test --locked local_model -- --ignored --nocapture
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -57,6 +66,7 @@ jobs:
           cache-on-failure: true
       - run: |
           CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked
+          bash linux/build-whisper.sh
           bash linux/package-native.sh
       - uses: actions/upload-artifact@v4
         with:

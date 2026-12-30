@@ -12,12 +12,22 @@ const BIN: &str =
     "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip";
 const MODEL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin";
 const EXE: &str = "Release/whisper-cli.exe";
+fn cli_path() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let bundled = std::env::current_exe().ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("whisper-cli")));
+        bundled.filter(|path| path.is_file()).unwrap_or_else(|| PathBuf::from("/usr/bin/whisper-cli"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    folder().join(EXE)
+}
 fn folder() -> PathBuf {
     default_db_path().with_file_name("whisper-1.9.2")
 }
 pub fn ready() -> bool {
     let dir = folder();
-    dir.join(EXE).is_file() && dir.join("tiny.bin").is_file()
+    cli_path().is_file() && dir.join("tiny.bin").is_file()
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -70,11 +80,17 @@ async fn download(
     fs::rename(tmp, path).map_err(err)
 }
 pub async fn setup(client: &Client, stop: &AtomicBool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if !cli_path().is_file() {
+        return Err("AI Sync requires whisper-cli".into());
+    }
+    #[cfg(not(target_os = "linux"))]
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err("Windows x64 only".into());
     }
     let dir = folder();
     fs::create_dir_all(&dir).map_err(err)?;
+    #[cfg(windows)]
     if !dir.join(EXE).is_file() {
         let zip = dir.join("runtime.zip");
         download(
@@ -119,6 +135,20 @@ pub async fn setup(client: &Client, stop: &AtomicBool) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn over_budget(child: &std::process::Child) -> bool {
+    fn rss(pid: u32) -> usize {
+        fs::read_to_string(format!("/proc/{pid}/status")).ok()
+            .and_then(|status| status.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<usize>().ok()
+            })).unwrap_or_default() * 1024
+    }
+    let total = rss(std::process::id()) + rss(child.id());
+    #[cfg(test)]
+    TEST_PEAK.fetch_max(total, Ordering::Relaxed);
+    total > 148 * 1024 * 1024
 }
 
 #[cfg(windows)]
@@ -176,9 +206,9 @@ fn run(mut cmd: Command, stop: &AtomicBool) -> Result<()> {
                 return Err(err(e));
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let high = over_budget(&child);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let high = false;
         if high || stop.load(Ordering::Relaxed) || start.elapsed().as_secs() > 40 {
             let _ = child.kill();
@@ -254,7 +284,7 @@ pub fn analyze(
             break;
         }
         live.energy(&fs::read(dir.join("part.wav")).map_err(err)?);
-        let mut cli = Command::new(dir.join(EXE));
+        let mut cli = Command::new(cli_path());
         cli.current_dir(&dir).args([
             "-m", "tiny.bin", "-f", "part.wav", "-ojf", "-of", "part", "-t", "1", "-bs", "1",
             "-bo", "1", "-nf", "-ng", "-ac", "550", "-l", lang, "-ml", "32", "-sow",
