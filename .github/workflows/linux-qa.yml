@@ -36,7 +36,7 @@ jobs:
           cp target/debug/mvt-music-station package/mvt-music-station
           cp target/debug/mvt-music-station squashfs-root/usr/bin/mvt-music-station
           pulseaudio --start --exit-idle-time=-1
-          bash .github/linux-test.sh
+          xvfb-run -a -s '-screen 0 1440x960x24' bash .github/linux-test.sh
       - if: always()
         uses: actions/upload-artifact@v4
         with:

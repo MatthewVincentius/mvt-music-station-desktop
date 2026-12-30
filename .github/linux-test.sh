@@ -1,21 +1,21 @@
 set -eu
 export PULSE_SERVER="unix:$(pactl info | sed -n 's/^Server String: //p' | sed 's/^unix://')"
 export PULSE_COOKIE="$HOME/.config/pulse/cookie"
-unset DISPLAY
+export HOST_DISPLAY="$DISPLAY"
+export XAUTHORITY="$XAUTHORITY"
 export XDG_RUNTIME_DIR="$(mktemp -d)"
-export XDG_SESSION_TYPE=wayland WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+export XDG_SESSION_TYPE=wayland WLR_BACKENDS=x11 WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
 printf 'output * mode 1440x960\nxwayland disable\ndefault_border none\n' > "$XDG_RUNTIME_DIR/config"
 sway -c "$XDG_RUNTIME_DIR/config" > evidence/wm.log 2>&1 &
 sleep 3
+unset DISPLAY
 export WAYLAND_DISPLAY="$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | head -1)")"
 export SWAYSOCK="$(find "$XDG_RUNTIME_DIR" -name 'sway-ipc*.sock' | head -1)"
 swaymsg -t get_outputs
 click() {
-  swaymsg seat seat0 cursor set "$1" "$2"
+  DISPLAY="$HOST_DISPLAY" xdotool mousemove "$1" "$2"
   sleep .4
-  swaymsg seat seat0 cursor press button1
-  sleep .2
-  swaymsg seat seat0 cursor release button1
+  DISPLAY="$HOST_DISPLAY" xdotool click 1
   sleep 2
 }
 export ZED_ALLOW_EMULATED_GPU=1
@@ -46,18 +46,20 @@ for mode in tar appimage; do
   if ! kill -0 "$pid"; then tail -20 "evidence/$mode.log"; continue; fi
   swaymsg -t get_tree > evidence/$mode-tree.json
   grim evidence/$mode-home.png
+  DISPLAY="$HOST_DISPLAY" xwininfo -root -tree | head -12
   click 82 387
   grim evidence/$mode-offline.png
-  click 390 281
+  click 430 207
   sleep 4
   grim evidence/$mode-play.png
   pactl list short sink-inputs || true
   timeout 8 ffmpeg -v error -f pulse -i @DEFAULT_MONITOR@ -t 2 -y "$HOME/audio.wav" || true
   ffmpeg -hide_banner -i "$HOME/audio.wav" -af volumedetect -f null - 2>&1 | grep volume || true
-  click 755 865
+  click 755 898
   grim evidence/$mode-paused.png
-  click 81 775
+  click 81 799
   grim evidence/$mode-settings.png
+  pactl list short sink-inputs || true
   kill -9 "$pid" || true
   wait "$pid" || true
 done
