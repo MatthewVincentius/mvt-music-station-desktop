@@ -171,15 +171,12 @@ fn find_chromium_browser() -> Option<PathBuf> {
             "chromium-browser",
             "brave-browser",
         ] {
-            if let Ok(out) = Command::new("which").arg(bin).output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if let Some(first) = s.lines().map(str::trim).find(|l| !l.is_empty()) {
-                        let p = PathBuf::from(first);
-                        if p.exists() {
-                            return Some(p);
-                        }
-                    }
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+                let candidate = dir.join(bin);
+                if candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+                    return Some(candidate);
                 }
             }
         }

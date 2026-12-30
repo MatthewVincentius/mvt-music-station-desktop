@@ -15,6 +15,7 @@ case "$1" in
     ;;
 esac
 command -v mvt-music-station
+/usr/lib/mvt-music-station/whisper-cli --help >/dev/null 2>&1
 ldd /usr/bin/mvt-music-station | tee /tmp/linked
 ! grep -q 'not found' /tmp/linked || exit 1
 test -f /usr/share/applications/mvt-music-station.desktop

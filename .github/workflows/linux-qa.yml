@@ -40,7 +40,7 @@ jobs:
       - name: Local AI alignment with synthetic speech
         run: |
           bash linux/build-whisper.sh
-          cp target/whisper/whisper-cli target/debug/deps/
+          sudo install -m755 target/whisper/whisper-cli /usr/bin/whisper-cli
           espeak-ng -v en-us -s 150 -w speech.wav "I see the moon above the trees. I hear the waves beyond the sea. The morning light will set me free."
           ffmpeg -v error -i speech.wav -af adelay=1500:all=1 -ar 16000 -ac 1 test.wav
           export XDG_DATA_HOME="$RUNNER_TEMP/ai"
