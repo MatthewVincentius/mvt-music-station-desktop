@@ -64,6 +64,12 @@ impl Recording {
             self.sound.push(sum / 320.);
         }
     }
+    // 20 ms frames. Bound a decoder timestamp by the first non-silent
+    // frame in this chunk; music itself is not evidence of vocal onset.
+    pub(super) fn first_sound(&self, start: usize) -> Option<f64> {
+        self.sound.get(start * 50..)?.iter().position(|&v| v > 0.0)
+            .map(|frame| frame as f64 / 50.)
+    }
     pub(super) fn capture(&mut self, v: &serde_json::Value, start: f64) {
         for seg in v["transcription"].as_array().into_iter().flatten() {
             let a = seg["offsets"]["from"].as_f64().unwrap_or(0.) / 1000.;

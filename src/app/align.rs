@@ -284,6 +284,7 @@ pub fn analyze(
             break;
         }
         live.energy(&fs::read(dir.join("part.wav")).map_err(err)?);
+        let Some(onset) = live.first_sound(start) else { continue; };
         let mut cli = Command::new(cli_path());
         cli.current_dir(&dir).args([
             "-m", "tiny.bin", "-f", "part.wav", "-ojf", "-of", "part", "-t", "1", "-bs", "1",
@@ -305,7 +306,7 @@ pub fn analyze(
                 {
                     continue;
                 }
-                heard.extend(norm(text).map(|c| (c, start as f64 + ms / 1000.)));
+                heard.extend(norm(text).map(|c| (c, start as f64 + (ms / 1000.).max(onset))));
             }
         }
     }
@@ -496,7 +497,7 @@ mod tests {
             TEST_PEAK.load(Ordering::Relaxed),
             output.lines
         );
-        assert!(output.synced && output.lines[0].time_sec.is_some_and(|s| s > 0.4));
+        assert!(output.synced && output.lines[0].time_sec.is_some_and(|s| (1.45..=1.85).contains(&s)));
     }
     #[test]
     fn split_unicode_token_does_not_abort_song() {
