@@ -1,0 +1,31 @@
+name: Linux release verification
+on:
+  push:
+    branches: [qa/linux-412]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio imagemagick zenity
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v4.1.2 -p '*.tar.gz' -p '*.AppImage'
+          mkdir -p package evidence
+          tar xf *.tar.gz -C package
+          chmod +x *.AppImage
+          ./*.AppImage --appimage-extract >/dev/null
+          pulseaudio --start
+          xvfb-run -a -s '-screen 0 1440x960x24' bash .github/linux-test.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-results
+          path: evidence
+          retention-days: 3
