@@ -3,6 +3,7 @@ set -euo pipefail
 case "$1" in
   ubuntu)
     export DEBIAN_FRONTEND=noninteractive
+    if [ -n "${2:-}" ]; then sed -i '/cdrom:/d' /etc/apt/sources.list; fi
     apt-get -qq update
     apt-get install -y --no-install-recommends /dist/*.deb fonts-dejavu-core mesa-vulkan-drivers
     ;;
@@ -10,7 +11,7 @@ case "$1" in
     dnf -y --setopt=install_weak_deps=False install /dist/*.rpm dejavu-sans-fonts mesa-vulkan-drivers
     ;;
   arch)
-    pacman -Syu --noconfirm --needed ttf-dejavu vulkan-swrast
+    if [ -z "${2:-}" ]; then pacman -Syu --noconfirm --needed ttf-dejavu vulkan-swrast; else pacman -Sy --noconfirm; fi
     pacman -U --noconfirm /dist/*.pkg.tar.zst
     ;;
 esac

@@ -1,0 +1,33 @@
+name: Desktop live ISO verification
+on:
+  push:
+    branches: [qa/linux-412]
+    paths: ['.github/live.sh', '.github/workflows/live.yml', '.github/verify-native.sh']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [linuxmint, cachyos, nobara]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-x86_64
+          path: dist/
+          run-id: 52800685461
+          github-token: ${{ github.token }}
+      - run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y --no-install-recommends systemd-container sway grim jq
+          (cd dist && sha256sum -c SHA256SUMS)
+          bash .github/live.sh ${{ matrix.distro }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.distro }}
+          path: '*.png'

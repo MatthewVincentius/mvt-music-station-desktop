@@ -2,6 +2,7 @@ name: Linux release verification
 on:
   push:
     branches: [qa/linux-412]
+    paths: ['src/**', 'linux/**', 'Cargo.*', '.github/linux-test.sh']
 permissions:
   contents: read
 jobs:
