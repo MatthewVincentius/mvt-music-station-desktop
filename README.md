@@ -21,6 +21,10 @@ Di Windows, installer menggunakan lokasi instalasi sebelumnya saat memperbarui a
 - **Koleksi** &mdash; Simpan lagu favorit, susun playlist, atau buka riwayat untuk menemukan lagu yang pernah diputar.
 - **Offline** &mdash; Pilih **Download** pada lagu yang boleh Anda simpan. Setelah unduhan selesai, buka **Offline** untuk memutar atau menghapus salinan lokal.
 
+### Lokasi unduhan
+
+Buka **Pengaturan ? Unduhan ? Ubah** untuk memilih folder tujuan. Pilihan ini berlaku untuk unduhan berikutnya. Lagu yang sudah disimpan tetap diputar dari lokasi semula. Aktifkan **Tanyakan lokasi penyimpanan setiap kali mengunduh** untuk memilih folder dan nama file per lagu tanpa mengubah folder utama.
+
 ## Mengikuti dan menyunting lirik
 
 Buka **Now Playing** dan pilih **Show** pada panel lirik. Klik baris yang memiliki penanda waktu untuk berpindah ke bagian lagu tersebut.

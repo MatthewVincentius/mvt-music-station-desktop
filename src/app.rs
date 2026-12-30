@@ -285,7 +285,7 @@ enum AppEvent {
     UrlResolved(Vec<Track>),
     AutoplayLoaded(Vec<Track>),
     GuideDone(Arc<AtomicBool>, Result<Option<lyrics::LyricsResult>,String>, Vec<String>),
-    Downloaded(Track,Result<(),String>),
+    Downloaded(Track,Result<PathBuf,String>),
 
     CookiesPicked(String),
     SpCookiesPicked(String),
@@ -404,6 +404,8 @@ pub struct MvtApp {
     home_generation: u64,
     guide: guide::Guide,
     offline: Vec<Track>,
+    download_dir: PathBuf,
+    ask_download: bool,
     delete_download: Option<String>,
     offline_queue: bool,
     saving: bool,
@@ -536,6 +538,8 @@ impl MvtApp {
 
         let (tx, rx) = mpsc::channel();
         let offline=offline::load(&conn);
+        let download_dir=offline::directory(&conn);
+        let ask_download=db::get_setting(&conn,"ask_download")=="1";
         let mut app = Self {
             db: Arc::new(Mutex::new(conn)),
             http: Client::builder().build().expect("Gagal membuat HTTP client"),
@@ -633,6 +637,8 @@ impl MvtApp {
             home_generation: 0,
             guide: guide::Guide::default(),
             offline,
+            download_dir,
+            ask_download,
             delete_download: None,
             offline_queue: false,
             saving:false,
@@ -2197,9 +2203,9 @@ impl MvtApp {
         let check_expiry=!self.home_loading && !self.logging_in_ytm && !self.ytm_rejected
             && !self.cookies_path.is_empty() && UI_VISIBLE.load(Ordering::Relaxed);
 
+        let local = offline::saved_path(&self.db.lock().unwrap(), &track.track_key);
         tokio_rt().spawn(async move {
             let mut tr = track;
-            let local=offline::path(&tr.track_key);
             if local.is_file(){
                 if LOAD_GEN.load(Ordering::SeqCst)==my_gen {
                     let _=tx.send(AppEvent::AudioReady{track:tr,path:local});
@@ -5151,6 +5157,7 @@ impl MvtApp {
                         el.child(div().text_xs().text_color(t.accent_amber).child(note))
                     })
             })
+            .child(self.download_settings(t, cx))
             .child(self.scroll_settings(t, cx))
             .children([
                 self.settings_toggle(
