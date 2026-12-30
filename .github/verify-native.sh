@@ -7,7 +7,8 @@ case "$1" in
       # The live system can have only a CD source; use its Ubuntu base archive.
       . /etc/os-release
       test "$UBUNTU_CODENAME" = noble
-      echo "deb https://archive.ubuntu.com/ubuntu noble main universe" >/tmp/live.list
+      printf 'deb https://archive.ubuntu.com/ubuntu %s main universe\n' noble noble-updates noble-security >/tmp/live.list
+      getent hosts archive.ubuntu.com >/dev/null
       echo 'Dir::Etc::sourcelist "/tmp/live.list"; Dir::Etc::sourceparts "-";' >/etc/apt/apt.conf.d/99liveqa
     fi
     apt-get -qq update

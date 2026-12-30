@@ -47,7 +47,7 @@ export WAYLAND_DISPLAY="$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'way
 export SWAYSOCK="$(find "$XDG_RUNTIME_DIR" -name 'sway-ipc*.sock' | head -1)"
 mkdir -p /tmp/mvt-wl
 ln "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" /tmp/mvt-wl/mvt-test
-sudo systemd-nspawn -q --register=no --resolv-conf=copy-host -D "$base/root" --bind-ro="$GITHUB_WORKSPACE/dist:/dist" --bind-ro="$GITHUB_WORKSPACE/.github/verify-native.sh:/check" --bind-ro=/tmp/mvt-wl:/tmp/mvt-wl /bin/bash /check "$family" "$1" >run.log 2>&1 &
+sudo systemd-nspawn -q --register=no --resolv-conf=replace-host -D "$base/root" --bind-ro="$GITHUB_WORKSPACE/dist:/dist" --bind-ro="$GITHUB_WORKSPACE/.github/verify-native.sh:/check" --bind-ro=/tmp/mvt-wl:/tmp/mvt-wl /bin/bash /check "$family" "$1" >run.log 2>&1 &
 pid=$!
 for n in {1..900}; do
  if swaymsg -t get_tree | jq -e '.. | objects | select(.shell? == "xdg_shell" and .name == "MVT Music Station")' >tree.json; then
