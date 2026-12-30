@@ -25,7 +25,7 @@ Release: 1
 Summary: MVT Music Station desktop music player
 License: LicenseRef-Unspecified
 BuildArch: x86_64
-Requires: alsa-lib, libxkbcommon-x11, libxcb, wayland-libs, vulkan-loader, fontconfig, /usr/bin/ffmpeg
+Requires: alsa-lib, libxkbcommon-x11, libxcb, libwayland-client.so.0()(64bit), vulkan-loader, fontconfig, /usr/bin/ffmpeg
 Recommends: yt-dlp, zenity
 %description
 Native music player with offline library and synchronized lyrics.

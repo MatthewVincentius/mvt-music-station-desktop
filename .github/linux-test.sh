@@ -47,6 +47,8 @@ for mode in tar appimage; do
   swaymsg -t get_tree > evidence/$mode-tree.json
   grim evidence/$mode-home.png
   DISPLAY="$HOST_DISPLAY" xwininfo -root -tree | head -12
+  timeout 6 "$bin"
+  test "$(swaymsg -t get_tree | jq '[.. | objects | select(.shell? == "xdg_shell")] | length')" = 1
   click 82 387
   grim evidence/$mode-offline.png
   click 430 173
@@ -60,7 +62,8 @@ for mode in tar appimage; do
   click 81 799
   grim evidence/$mode-settings.png
   pactl list short sink-inputs || true
-  kill -9 "$pid" || true
+  click 1415 15
+  if kill -0 "$pid" 2>/dev/null; then echo "Close button failed"; exit 1; fi
   wait "$pid" || true
 done
 bash package/uninstall.sh

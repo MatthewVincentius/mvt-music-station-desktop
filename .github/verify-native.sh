@@ -18,9 +18,10 @@ command -v mvt-music-station
 ldd /usr/bin/mvt-music-station | tee /tmp/linked
 ! grep -q 'not found' /tmp/linked || exit 1
 test -f /usr/share/applications/mvt-music-station.desktop
-export HOME=/tmp/qa-home XDG_RUNTIME_DIR=/tmp/mvt-wl WAYLAND_DISPLAY=mvt-test XDG_SESSION_TYPE=wayland
+export HOME=/tmp/qa-home XDG_RUNTIME_DIR=/tmp/mvt-runtime WAYLAND_DISPLAY=/tmp/mvt-wl/mvt-test XDG_SESSION_TYPE=wayland
 unset DISPLAY
 mkdir -p "$HOME"
+mkdir -m700 "$XDG_RUNTIME_DIR"
 mvt-music-station >/tmp/qa.log 2>&1 &
 pid=$!
 sleep 10
