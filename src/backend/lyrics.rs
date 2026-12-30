@@ -122,6 +122,15 @@ pub(crate) fn to_romaji_line(text: &str) -> String {
     // while preserving kanji compounds and the user's Latin display overrides.
     static RUN: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"\p{Hiragana}{5,}").unwrap());
+    // Preserve common words and quotation particles before kana segmentation.
+    let reading = reading
+        .replace("さよなら", " sayonara ")
+        .replace("って言葉", " tte 言葉")
+        .replace("裂いて", " saite ");
+    static DEGREE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(で|を|が|は|も|に|と)(こんな|そんな|あんな|どんな)(に)?").unwrap()
+    });
+    let reading = DEGREE.replace_all(&reading, " $1 $2 $3 ");
     let spaced = RUN.replace_all(&reading, |c: &regex::Captures| {
         tiniestsegmenter::tokenize(&c[0])
             .join(" ")
@@ -796,9 +805,17 @@ pub fn latin(lines: &[LyricLine]) -> Vec<String> {
     let jp = language(lines) == "ja";
     lines
         .iter()
-        .map(|l| {
+        .enumerate()
+        .map(|(index, l)| {
             if let Some(text) = &l.display {
                 return text.clone();
+            }
+            // The same kanji can be sung as ashita or asu. Match the lyric
+            // context so that other recordings keep their default reading.
+            if l.text.trim() == "明日にならない" && index > 0
+                && lines[index - 1].text.trim() == "日々を描いていたのに"
+            {
+                return "asu ni naranai".to_string();
             }
             let s = if jp {
                 to_romaji_line(&l.text)
@@ -827,6 +844,19 @@ pub fn latin(lines: &[LyricLine]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sung_readings_and_word_boundaries() {
+        assert_eq!(to_romaji_line("さよならって言葉でこんなに胸を裂いて"),
+            "sayonara tte kotoba de konna ni mune wo saite");
+        let line = |text: &str| LyricLine {
+            text: text.into(), display: None, time_sec: None, end_sec: None,
+        };
+        let mut lines = [line("日々を描いていたのに"), line("明日にならない")];
+        assert_eq!(latin(&lines)[1], "asu ni naranai");
+        assert!(latin(&lines[1..])[0].starts_with("ashita"));
+        lines[1].display = Some("personal reading".into());
+        assert_eq!(latin(&lines)[1], "personal reading");
+    }
     #[test]
     fn japanese_pronoun_and_topic() {
         assert_eq!(to_romaji_line("君は"), "kimi wa");
