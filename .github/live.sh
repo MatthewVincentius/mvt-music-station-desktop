@@ -55,7 +55,7 @@ for n in {1..900}; do
    grim "$GITHUB_WORKSPACE/$1.png"
    break
  fi
- kill -0 "$pid" || break
+ sudo kill -0 "$pid" 2>/dev/null || break
  sleep 1
 done
 wait "$pid" || { tail -65 run.log; exit 1; }
