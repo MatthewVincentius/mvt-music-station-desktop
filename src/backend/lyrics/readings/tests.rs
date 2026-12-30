@@ -92,3 +92,49 @@ fn explicit_overrides_and_evidence() {
     assert!(!confirm(&mut lines[0], "このじかんを", 0.99));
     assert_eq!(latin(&lines)[0], "manual");
 }
+
+#[test]
+fn independent_reading_corpus() {
+    let mut seen = std::collections::HashSet::new();
+    for row in include_str!("cases.txt").lines() {
+        let fields: Vec<_> = row.split('|').collect();
+        assert_eq!(fields.len(), 3);
+        let (group, input, expected) = (fields[0], fields[1], fields[2]);
+        assert!(seen.insert(input), "duplicate fixture: {input}");
+        // A separate kana cue supplies the track language for Han-only titles.
+        let raw = format!("[00:01.50]{input}\n[00:22.00]うた");
+        let cues = parse_synced_lrc(&raw, false);
+        assert_eq!(cues[0].text, input);
+        assert_eq!(cues[0].time_sec, Some(1.5));
+        assert_eq!(latin(&cues)[0], expected, "{group}: {input}");
+    }
+    assert!(seen.len() >= 200);
+}
+
+#[test]
+fn only_the_target_may_change_in_mixed_script() {
+    let mut lines = parse_synced_lrc("[00:02.50]明日の空", false);
+    assert!(!confirm(&mut lines[0], "明日の空", 0.99));
+    assert!(!confirm(&mut lines[0], "あすの海", 0.99));
+    assert!(!confirm(&mut lines[0], "あすの空", 0.5));
+    assert!(confirm(&mut lines[0], "あすの空", 0.99));
+    assert_eq!(latin(&lines)[0], "asu no sora");
+    assert_eq!(lines[0].text, "明日の空");
+    lines[0].text = "明日の雨".into();
+    assert!(validated(&lines[0]).is_none());
+}
+#[test]
+fn neighbouring_cues_do_not_override_dates_or_annotations() {
+    for (text, expected) in [
+        ("[00:01]あの\n[00:02]日\n[00:03]に帰る", "hi"),
+        ("[00:01]君がいた\n[00:02]時\n[00:03]のこと", "toki"),
+        ("[00:01]あの\n[00:02]日曜日に", "nichiyoubi ni"),
+        ("[00:01]あの\n[00:02]時間（とき）", "toki"),
+        ("[00:01]この\n[00:02]時計", "tokei"),
+        ("[00:01]あの\n[00:02]日（にち）", "nichi"),
+    ] {
+        let cues = parse_synced_lrc(text, false);
+        assert_eq!(latin(&cues)[1], expected);
+        assert_eq!(cues[1].time_sec, Some(2.));
+    }
+}

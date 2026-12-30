@@ -89,6 +89,7 @@ fn romaji_in_context(text: &str, prev: &str, next: &str) -> String {
             .unwrap()
     });
     let sung = GLOSS.replace_all(trimmed, " ${1} ");
+    let sung = readings::lexical(&sung);
     let mut chars = sung.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{541b}'
@@ -117,6 +118,7 @@ fn romaji_in_context(text: &str, prev: &str, next: &str) -> String {
             .replace("一日一日", " ichinichi ichinichi ");
     }
     let reading = readings::contextual(&reading, prev, next);
+    let reading = readings::inflections(&reading);
     // Handle compound particles before Kakasi merges the surrounding kana.
     // Limit bare topic markers to pronouns to keep words like haha intact.
     static TOPIC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {

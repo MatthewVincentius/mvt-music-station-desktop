@@ -48,6 +48,7 @@ fn standalone(left: &str, c: char, right: &str) -> bool {
                 left,
                 &[
                     "同", "当", "一", "臨", "定", "時", "常", "正", "随", "瞬", "午前", "午後",
+                    "日",
                 ],
             )
         }
@@ -56,7 +57,8 @@ fn standalone(left: &str, c: char, right: &str) -> bool {
                 right,
                 &[
                     "曜", "本", "記", "常", "付", "程", "中", "光", "差", "暮", "帰", "出", "焼",
-                    "々", "向", "陰", "比", "替", "和", "没", "月", "数", "間", "夜",
+                    "々", "向", "陰", "比", "替", "和", "没", "月", "数", "間", "夜", "時", "課",
+                    "刊", "誌", "米", "当", "用品",
                 ],
             ) && !ends(
                 left,
@@ -99,6 +101,7 @@ pub(super) fn contextual(text: &str, prev: &str, next: &str) -> String {
         let modifier = ends(
             l,
             &[
+                "同じ",
                 "あの",
                 "その",
                 "この",
@@ -154,8 +157,8 @@ fn compact(s: &str) -> String {
 }
 
 // Only accept a complete phonetic match with context on at least one side.
-// Transcribed kanji are deliberately excluded: feeding the same ambiguous
-// spelling through the dictionary again cannot confirm a singer's reading.
+// The ambiguous word must be transcribed in kana. Any remaining kanji
+// must match the source literally on both sides of that word.
 const ALTERNATIVES: &[(&str, [&str; 2])] = &[
     ("時間", ["jikan", "toki"]),
     ("明日", ["ashita", "asu"]),
@@ -181,7 +184,7 @@ pub(crate) fn confirm(line: &mut LyricLine, kana: &str, confidence: f64) -> bool
         || !(0.85..=1.).contains(&confidence)
         || kana
             .chars()
-            .any(|c| c.is_alphabetic() && !matches!(c, 'ぁ'..='ヿ'))
+            .any(|c| c.is_alphabetic() && !matches!(c, 'ぁ'..='ヿ' | '一'..='龯'))
         || line.text.contains(['(', '（'])
         || line.text.len() > 600
         || kana.len() > 900
@@ -198,6 +201,18 @@ pub(crate) fn confirm(line: &mut LyricLine, kana: &str, confidence: f64) -> bool
             || (word.chars().count() == 1 && !standalone(left, word.chars().next().unwrap(), right))
         {
             continue;
+        }
+        if kana.contains(|c: char| matches!(c, '一'..='龯')) {
+            let Some(spoken) = kana
+                .trim_end_matches(['。', '、'])
+                .strip_prefix(left)
+                .and_then(|rest| rest.strip_suffix(right))
+            else {
+                continue;
+            };
+            if spoken.is_empty() || !spoken.chars().all(|c| matches!(c, 'ぁ'..='ヿ')) {
+                continue;
+            }
         }
         for choice in choices {
             let candidate = to_romaji_line(&format!("{left} {choice} {right}"));
@@ -220,3 +235,125 @@ pub(crate) fn confirm(line: &mut LyricLine, kana: &str, confidence: f64) -> bool
 }
 #[cfg(test)]
 mod tests;
+
+// Resolve lexical units before isolating day/time heads. Explicit annotations
+// have already been converted to a space-delimited kana span at this point.
+pub(super) fn lexical(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static UNITS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"こんにちは|日時|日の出|二?十四日|十日|[六八]時間?|一日に[一二三四五六七八九十何数]+[回度食錠枚]|\p{Han}っ[たて]|生の(?:声|音|魚|肉|野菜)|[扉窓戸]が開く|[風雨雪]が止む|彼の|な人"
+    ).unwrap()
+    });
+    let words = UNITS.replace_all(text, |caps: &regex::Captures| {
+        let word = &caps[0];
+        let left = &text[..caps.get(0).unwrap().start()];
+        match word {
+            "こんにちは" => " konnichiwa ".into(),
+            "日時" if !ends(left, &["今", "明", "昨", "先", "毎"]) => " nichiji ".into(),
+            "日の出"
+                if !text[caps.get(0).unwrap().end()..].starts_with(['会', '来', '発'])
+                    && !ends(
+                        left,
+                        &["今", "明", "昨", "先", "毎", "あの", "この", "どの"],
+                    ) =>
+            {
+                " hinode ".into()
+            }
+            "十日" if !ends(left, &["二", "三"]) => " tooka ".into(),
+            "二十四日" => " nijuuyokka ".into(),
+            "十四日" => " juuyokka ".into(),
+            "六時" | "八時" | "六時間" | "八時間" => format!(
+                "{}{} ",
+                if word.starts_with('六') {
+                    "roku"
+                } else {
+                    "hachi"
+                },
+                if word.ends_with('間') { "jikan" } else { "ji" }
+            ),
+            "彼の" if left.is_empty() || !left.ends_with(|c: char| matches!(c, '一'..='龯')) => {
+                " kare no ".into()
+            }
+            "な人"
+                if !text[caps.get(0).unwrap().end()..]
+                    .starts_with(|c: char| matches!(c, '一'..='龯')) =>
+            {
+                "な hito ".into()
+            }
+            _ if word.ends_with("が止む") => format!("{}が yamu ", word.chars().next().unwrap()),
+            _ if word.contains('っ') => {
+                let kana = kakasi::convert(word).hiragana.replace(' ', "");
+                if kana.contains('っ') && !kana.contains(|c: char| matches!(c, '一'..='龯')) {
+                    format!(" {} ", kakasi::convert(kana).romaji)
+                } else {
+                    word.to_owned()
+                }
+            }
+            _ if word.starts_with("一日に") && !left.ends_with('月') => {
+                format!(" ichinichi に{}", &word["一日に".len()..])
+            }
+            _ if word.starts_with("生の")
+                && !left.ends_with(|c: char| matches!(c, '一'..='龯')) =>
+            {
+                format!(" nama の{}", &word["生の".len()..])
+            }
+            _ if word.ends_with("が開く") => format!("{}が aku ", word.chars().next().unwrap()),
+            _ => word.to_owned(),
+        }
+    });
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(\p{Han}+さん|\p{Han}+|[\p{Hiragana}\p{Katakana}]+ )([はへ])").unwrap()
+    });
+    MARKER
+        .replace_all(&words, |caps: &regex::Captures| {
+            let right = &words[caps.get(0).unwrap().end()..];
+            let noun = &caps[1];
+            let boundary = right
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() || matches!(c, '一'..='龯'));
+            if matches!(noun, "時" | "日") && &caps[2] == "は" {
+                caps[0].to_owned()
+            } else if boundary && noun == "君" && &caps[2] == "へ" {
+                " kimi e ".to_owned()
+            } else if boundary && (&caps[2] == "へ" || !ends(noun, &["君", "私", "彼", "僕", "俺"]))
+            {
+                format!("{} {} ", noun, if &caps[2] == "は" { "wa" } else { "e" })
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned()
+}
+
+pub(super) fn inflections(words: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static JOIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"同時に|一緒に|時点で|三十日|このまま|そのまま|あのまま|がない|になる|さん[のがとをもに]|[生消見燃変越増教答考伝覚迎与支]える|[明開抜逃負溶欠掛]ける|[晴生離忘疲流壊倒揺]れた|生まれた|[引咲泣歩書聞届続吹]い[てた]|[新美悲楽寂優嬉愛涼眩恋]しい|冷たい|[痛眠強弱青赤白黒遠重深長短高広]い|生きている"
+    ).unwrap()
+    });
+    JOIN.replace_all(words, |caps: &regex::Captures| {
+        let word = &caps[0];
+        let left = &words[..caps.get(0).unwrap().start()];
+        if word.starts_with("さん") && !left.ends_with(|c: char| matches!(c, '一'..='龯')) {
+            return word.to_owned();
+        }
+        match word {
+            "同時に" => " 同時 に ".into(),
+            "一緒に" => " 一緒 に ".into(),
+            "時点で" => " 時点 で ".into(),
+            "三十日" => " sanjuunichi ".into(),
+            "がない" => " が ない ".into(),
+            "になる" => " に なる ".into(),
+            "生きている" => " ikite iru ".into(),
+            _ if word.starts_with("さん") => format!(" san {} ", &word["さん".len()..]),
+            _ if word.ends_with("まま") => format!("{} mama ", word.trim_end_matches("まま")),
+            _ => format!(" {} ", kakasi::convert(word).romaji.replace(' ', "")),
+        }
+    })
+    .into_owned()
+}

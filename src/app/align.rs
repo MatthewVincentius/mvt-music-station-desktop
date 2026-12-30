@@ -245,7 +245,7 @@ fn phonetic_segment(seg: &serde_json::Value, base: f64) -> Option<KanaSegment> {
     if kana.is_empty()
         || !kana
             .chars()
-            .all(|c| matches!(c, 'ぁ'..='ヿ' | '。' | '、' | ' '))
+            .all(|c| matches!(c, 'ぁ'..='ヿ' | '一'..='龯' | '。' | '、' | ' '))
     {
         return None;
     }
@@ -254,6 +254,7 @@ fn phonetic_segment(seg: &serde_json::Value, base: f64) -> Option<KanaSegment> {
     if !(0.0..end).contains(&start) || end > 10.1 {
         return None;
     }
+    if !kana.chars().any(|c| matches!(c,'ぁ'..='ヿ')) { return None; }
     let confidence = seg["tokens"]
         .as_array()?
         .iter()
@@ -511,6 +512,27 @@ fn align(lines: &mut [LyricLine], heard: &[(char, f64)]) -> Result<()> {
     if anchors.len() < 2 || anchors.len() * 4 < count {
         return Err("No reliable match".into());
     }
+    // A complete LRC with broad, close agreement is more precise than
+    // quantized token boundaries. Preserve its missing vocal anchors and ends.
+    if anchors.len() >= 3
+        && anchors.len() * 4 >= count * 3
+        && lines
+            .iter()
+            .filter(|l| !l.text.trim().is_empty())
+            .all(|l| l.time_sec.is_some())
+        && lines
+            .iter()
+            .filter_map(|l| l.time_sec)
+            .try_fold(-1., |prev, t| {
+                (t.is_finite() && t >= 0. && t > prev).then_some(t)
+            })
+            .is_some()
+        && anchors
+            .iter()
+            .all(|&(i, t)| lines[i].time_sec.is_some_and(|x| (x - t).abs() <= 0.35))
+    {
+        return Ok(());
+    }
     for line in lines.iter_mut() {
         line.end_sec = None;
         line.time_sec = None
@@ -529,6 +551,7 @@ fn align(lines: &mut [LyricLine], heard: &[(char, f64)]) -> Result<()> {
     }
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +566,83 @@ mod tests {
         assert!(display[0].contains("toki"));
         assert!(display[1].contains("jikan"));
         assert_eq!(lines[0].text, "この時間を");
+    }
+
+    #[test]
+    #[ignore = "Isolated APPDATA, FFmpeg, installed tiny model and MVT_JA_QA_WAV"]
+    fn japanese_audio_to_highlight() {
+        let source =
+            "[00:01.00]あの日の空\n[00:03.00]この時を\n[00:05.00]今日の天気\n[00:07.00]明日の空";
+        let original = lyrics::parse_synced_lrc(source, false);
+        let data = LyricsResult {
+            source: "test".into(),
+            synced: true,
+            lines: original.clone(),
+        };
+        let output = analyze(
+            std::env::var("MVT_JA_QA_WAV").unwrap().into(),
+            10.,
+            data,
+            Arc::default(),
+            Arc::default(),
+        )
+        .unwrap();
+        let rendered = lyrics::latin(&output.lines);
+        let mut errors = vec![];
+        for (i, l) in output.lines.iter().enumerate() {
+            assert_eq!(l.text, original[i].text);
+            if let Some(t) = l.time_sec {
+                errors.push((t - original[i].time_sec.unwrap()).abs());
+                assert_eq!(lyrics::active_line(&output, t + 0.01), Some(i));
+            }
+        }
+        println!("AUDIO CHECK {rendered:?} absolute errors {errors:?}");
+        assert_eq!(
+            rendered,
+            [
+                "ano hi no sora",
+                "kono toki wo",
+                "kyou no tenki",
+                "ashita no sora"
+            ]
+        );
+        assert_eq!(errors, vec![0.; 4]);
+    }
+    #[test]
+    #[ignore = "Local Open JTalk and Whisper JSON. No network or user library required."]
+    fn synthetic_readings() {
+        type Sample = (String, String, String, Vec<serde_json::Value>);
+        let samples: Vec<Sample> =
+            serde_json::from_slice(&fs::read(std::env::var("MVT_JA_TEST_JSON").unwrap()).unwrap())
+                .unwrap();
+        let (mut correct, mut confirmed, mut wrong, mut lexical, mut annotated) = (0, 0, 0, 0, 0);
+        for (text, kana, expected, output) in &samples {
+            let mut lines =
+                lyrics::parse_synced_lrc(&format!("[00:00.00]{text}\n[00:04.00]うた"), false);
+            let target = expected.replace(' ', "");
+            let before = lyrics::latin(&lines)[0].replace(' ', "");
+            lexical += usize::from(before == target);
+            let segments = output
+                .iter()
+                .filter_map(|s| phonetic_segment(s, 0.))
+                .collect::<Vec<_>>();
+            validate_readings(&mut lines, &segments);
+            let after = lyrics::latin(&lines)[0].replace(' ', "");
+            correct += usize::from(after == target);
+            confirmed += usize::from(lines[0].phonetic.is_some());
+            wrong += usize::from(lines[0].phonetic.is_some() && after != target);
+            assert_eq!(lines[0].time_sec, Some(0.));
+            assert_eq!(lines[0].text, *text);
+            let exact = lyrics::to_romaji_line(kana).replace(' ', "");
+            annotated += usize::from(exact == target);
+            if after != target {
+                println!("Unconfirmed: {text} default={after}, target={target}");
+            }
+        }
+        println!("SYNTHETIC total={} default={lexical} after={correct} phonetic={confirmed} wrong={wrong} kana={annotated}",samples.len());
+        assert_eq!(annotated, samples.len());
+        assert_eq!(wrong, 0);
+        assert!(correct >= lexical);
     }
 
     #[test]
@@ -624,6 +724,26 @@ mod tests {
         let stop = AtomicBool::new(true);
         assert_eq!(run(Command::new("unused"), &stop).unwrap_err(), "Cancelled");
     }
+    #[test]
+    fn protect_complete_lrc_only_when_vocals_agree() {
+        let mut cues = lyrics::parse_synced_lrc(
+            "[00:01]first abc\n[00:03]second def\n[00:05]third ghi\n[00:07]last jkl",
+            false,
+        );
+        cues[3].end_sec = Some(8.25);
+        let heard = |shift: f64| {
+            [("first abc", 1.1), ("second def", 3.2), ("third ghi", 5.3)]
+                .into_iter()
+                .flat_map(|(s, t)| norm(s).map(move |c| (c, t + shift)))
+                .collect::<Vec<_>>()
+        };
+        align(&mut cues, &heard(0.)).unwrap();
+        assert_eq!((cues[3].time_sec, cues[3].end_sec), (Some(7.), Some(8.25)));
+        align(&mut cues, &heard(30.)).unwrap();
+        assert_eq!(cues[0].time_sec, Some(31.1));
+        assert_eq!(cues[3].time_sec, None);
+    }
+
     #[test]
     fn intro_and_pause() {
         let mut lines: Vec<_> = ["moon above", "my heart", "morning light", "moon above"]
