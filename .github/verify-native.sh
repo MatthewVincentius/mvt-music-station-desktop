@@ -21,7 +21,13 @@ case "$1" in
     if [ -z "${2:-}" ]; then pacman -Syu --noconfirm --needed ttf-dejavu vulkan-swrast; else
       pacman-key --init
       pacman-key --populate archlinux cachyos
-      pacman -Sy --noconfirm
+      if ! pacman -Sy --noconfirm > /tmp/sync.log 2>&1; then
+        tail -12 /tmp/sync.log
+        grep -q "Landlock is not supported" /tmp/sync.log || exit 1
+        # Only this disposable overlay lacks Landlock, keep signature and syscall checks.
+        sed -i '/^\[options\]/a DisableSandboxFilesystem' /etc/pacman.conf
+        pacman -Sy --noconfirm
+      fi
     fi
     pacman -U --noconfirm /dist/*.pkg.tar.zst
     ;;
