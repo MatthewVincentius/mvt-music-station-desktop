@@ -106,7 +106,13 @@ pub(crate) fn to_romaji_line(text: &str) -> String {
             .replace("一日中", " ichinichijuu ")
             .replace("一日一日", " ichinichi ichinichi ");
     }
-    let converted = kakasi::convert(&reading).romaji;
+    // Kakasi groups consecutive hiragana. Tokenize long runs before conversion
+    // while preserving kanji compounds and the user's Latin display overrides.
+    static RUN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\p{Hiragana}{5,}").unwrap());
+    let spaced = RUN.replace_all(&reading, |c: &regex::Captures| {
+        tiniestsegmenter::tokenize(&c[0]).join(" ")
+    });
+    let converted = kakasi::convert(&spaced).romaji;
     // Rapikan spasi ganda dan tanda baca
     converted
         .replace("　", " ")
@@ -806,6 +812,10 @@ pub fn latin(lines: &[LyricLine]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kana_spacing() {
+        assert_eq!(to_romaji_line("みんなもそうならいいな"), "minna mo sou nara ii na");
+    }
     #[test]
     fn sung_reading_overrides_kanji() {
         assert_eq!(

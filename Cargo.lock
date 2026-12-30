@@ -3136,7 +3136,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mvt-music-station"
-version = "4.1.0"
+version = "4.1.1"
 dependencies = [
  "base64 0.22.1",
  "deunicode",
@@ -3152,6 +3152,7 @@ dependencies = [
  "sha1",
  "sha2",
  "tempfile",
+ "tiniestsegmenter",
  "tokio",
  "urlencoding",
  "winreg",
@@ -5481,6 +5482,12 @@ name = "time-core"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "tiniestsegmenter"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f39721481fb54f0e9f3a1da5a6ac6063c61ec62ec828cd5e1860acce9458f40"
 
 [[package]]
 name = "tiny-skia"

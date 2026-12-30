@@ -1,14 +1,16 @@
+<img src="assets/mvt-logo.png" width="240" alt="MVT Music Station">
+
 # MVT Music Station Desktop
 
 Pemutar musik untuk Windows dan Linux dengan koleksi offline, antrean putar, dan lirik tersinkronisasi. Cari lagu atau tempel tautan YouTube, susun playlist, lalu ikuti lirik dalam tulisan asli atau huruf Latin.
 
-[Unduh aplikasi](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/latest) &middot; [Perubahan di 4.1.0](docs/releases/4.1.0.md) &middot; [Panduan build](README-SETUP.txt)
+[Unduh aplikasi](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/latest) &middot; [Perubahan di 4.1.1](docs/releases/4.1.1.md) &middot; [Panduan build](README-SETUP.txt)
 
 ## Instalasi
 
 | Platform | Paket | Cara memasang |
 | --- | --- | --- |
-| Windows x64 | [Installer 4.1.0](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.0/MVT-Music-Station-4.1.0-Setup.exe) | Jalankan installer dan pilih folder tujuan. FFmpeg dan yt-dlp sudah disertakan. |
+| Windows x64 | [Installer 4.1.1](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.1/MVT-Music-Station-4.1.1-Setup.exe) | Jalankan installer dan pilih folder tujuan. FFmpeg dan yt-dlp sudah disertakan. |
 | Linux x86_64 | [AppImage atau tar.gz](https://github.com/MatthewVincentius/mvt-music-station-desktop/releases) | Pasang FFmpeg dan yt-dlp. Beri izin eksekusi pada AppImage atau ekstrak arsip lalu jalankan `./install.sh` dari folder hasil ekstraksi. |
 
 Di Windows, installer menggunakan lokasi instalasi sebelumnya saat memperbarui aplikasi. Untuk instalasi baru, folder awal adalah `D:\MVTMusicStation` jika drive D tersedia.

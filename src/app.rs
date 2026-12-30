@@ -3051,7 +3051,7 @@ impl MvtApp {
                             .text_xs()
                             .text_color(t.text_dim)
                             .child("MVT Music Station")
-                            .child(div().text_color(t.text_muted).child("v4.1.0")),
+                            .child(div().text_color(t.text_muted).child(concat!("v", env!("CARGO_PKG_VERSION")))),
                     ),
             )
     }
