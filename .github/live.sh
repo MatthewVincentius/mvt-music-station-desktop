@@ -31,8 +31,13 @@ if [ -f squash/LiveOS/rootfs.img ]; then
  lower=$base/os
 fi
 sudo mount -t overlay overlay -o "lowerdir=$lower,upperdir=$base/upper,workdir=$base/work" root
-cat root/usr/lib/os-release
-grep -Eq "^ID=[\"']?$1[\"']?$" root/usr/lib/os-release
+if [ "$1" = cachyos ]; then
+  sudo chroot root /bin/bash -ec 'cat /etc/os-release; pacman -Q cachyos-keyring; pacman -Qq | grep "^cachyos-" | head -20'
+  sudo chroot root /usr/bin/pacman -Q cachyos-keyring
+else
+  cat root/usr/lib/os-release
+  grep -Eq "^ID=[\"']?$1[\"']?$" root/usr/lib/os-release
+fi
 export XDG_RUNTIME_DIR="$(mktemp -d)" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
 unset DISPLAY
 printf 'output * mode 1440x960\nxwayland disable\ndefault_border none\n' > "$XDG_RUNTIME_DIR/config"
