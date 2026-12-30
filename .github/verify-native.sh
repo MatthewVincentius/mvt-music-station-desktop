@@ -38,6 +38,9 @@ case "$1" in
         pacman -Sy --noconfirm
       fi
     fi
+    if [ "${2:-}" = cachyos ]; then
+      pacman -S --noconfirm --needed vulkan-swrast ttf-dejavu
+    fi
     pacman -U --noconfirm /dist/*.pkg.tar.zst
     ;;
 esac
@@ -48,6 +51,7 @@ ldd /usr/bin/mvt-music-station | tee /tmp/linked
 test -f /usr/share/applications/mvt-music-station.desktop
 export HOME=/tmp/qa-home XDG_RUNTIME_DIR=/tmp/mvt-runtime WAYLAND_DISPLAY=/tmp/mvt-wl/mvt-test XDG_SESSION_TYPE=wayland
 unset DISPLAY
+export ZED_ALLOW_EMULATED_GPU=1
 mkdir -p "$HOME"
 mkdir -m700 "$XDG_RUNTIME_DIR"
 mvt-music-station >/tmp/qa.log 2>&1 &
@@ -56,6 +60,7 @@ sleep 10
 kill -0 "$pid" || { tail -30 /tmp/qa.log; exit 1; }
 touch "$HOME/ready"
 sleep 10
+tail -12 /tmp/qa.log
 kill -9 "$pid"
 case "$1" in
   ubuntu) dpkg -r mvt-music-station ;;

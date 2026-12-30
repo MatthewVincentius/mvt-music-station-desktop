@@ -51,13 +51,13 @@ sudo systemd-nspawn -q --system-call-filter="landlock_create_ruleset landlock_ad
 pid=$!
 for n in {1..900}; do
  if swaymsg -t get_tree | jq -e '.. | objects | select(.shell? == "xdg_shell" and .name == "MVT Music Station")' >tree.json; then
-   sleep 3
+   sleep 5
    grim "$GITHUB_WORKSPACE/$1.png"
-   break
+   if [ "$(stat -c %s "$GITHUB_WORKSPACE/$1.png")" -gt 30000 ]; then break; fi
  fi
  sudo kill -0 "$pid" 2>/dev/null || break
  sleep 1
 done
 wait "$pid" || { tail -65 run.log; exit 1; }
 tail -15 run.log
-test -s "$GITHUB_WORKSPACE/$1.png"
+test "$(stat -c %s "$GITHUB_WORKSPACE/$1.png")" -gt 30000
