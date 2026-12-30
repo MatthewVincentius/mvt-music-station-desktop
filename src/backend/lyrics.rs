@@ -109,6 +109,11 @@ pub(crate) fn to_romaji_line(text: &str) -> String {
             .replace("一日中", " ichinichijuu ")
             .replace("一日一日", " ichinichi ichinichi ");
     }
+    // Standalone day after an adjective or demonstrative, excluding date compounds.
+    static STANDALONE_DAY: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(な|この|その|あの|どの|こんな|そんな|あんな|どんな)日(だ|で|に|は|が|も|を|の|から|まで|$)").unwrap()
+    });
+    let reading = STANDALONE_DAY.replace_all(&reading, "$1 hi $2 ");
     // Handle compound particles before Kakasi merges the surrounding kana.
     // Limit bare topic markers to pronouns to keep words like haha intact.
     static TOPIC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
@@ -856,6 +861,13 @@ mod tests {
         assert!(latin(&lines[1..])[0].starts_with("ashita"));
         lines[1].display = Some("personal reading".into());
         assert_eq!(latin(&lines)[1], "personal reading");
+    }
+    #[test]
+    fn standalone_day_reading() {
+        assert_eq!(to_romaji_line("ああ なんて素敵な日だ"), "aa nante suteki na hi da");
+        assert_eq!(to_romaji_line("あの日"), "ano hi");
+        assert!(to_romaji_line("日曜日").contains("nichiyoubi"));
+        assert!(to_romaji_line("明日").starts_with("ashita"));
     }
     #[test]
     fn japanese_pronoun_and_topic() {
