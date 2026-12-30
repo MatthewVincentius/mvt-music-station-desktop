@@ -3,7 +3,13 @@ set -euo pipefail
 case "$1" in
   ubuntu)
     export DEBIAN_FRONTEND=noninteractive
-    if [ -n "${2:-}" ]; then sed -i '/cdrom:/d' /etc/apt/sources.list; fi
+    if [ -n "${2:-}" ]; then
+      # The live system can have only a CD source; use its Ubuntu base archive.
+      . /etc/os-release
+      test "$UBUNTU_CODENAME" = noble
+      echo "deb https://archive.ubuntu.com/ubuntu noble main universe" >/tmp/live.list
+      echo 'Dir::Etc::sourcelist "/tmp/live.list"; Dir::Etc::sourceparts "-";' >/etc/apt/apt.conf.d/99liveqa
+    fi
     apt-get -qq update
     apt-get install -y --no-install-recommends /dist/*.deb fonts-dejavu-core mesa-vulkan-drivers
     ;;
@@ -11,7 +17,11 @@ case "$1" in
     dnf -y --setopt=install_weak_deps=False install /dist/*.rpm dejavu-sans-fonts mesa-vulkan-drivers
     ;;
   arch)
-    if [ -z "${2:-}" ]; then pacman -Syu --noconfirm --needed ttf-dejavu vulkan-swrast; else pacman -Sy --noconfirm; fi
+    if [ -z "${2:-}" ]; then pacman -Syu --noconfirm --needed ttf-dejavu vulkan-swrast; else
+      pacman-key --init
+      pacman-key --populate archlinux cachyos
+      pacman -Sy --noconfirm
+    fi
     pacman -U --noconfirm /dist/*.pkg.tar.zst
     ;;
 esac
