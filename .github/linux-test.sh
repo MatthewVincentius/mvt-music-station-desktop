@@ -2,6 +2,7 @@ set -eu
 export PULSE_SERVER="unix:$(pactl info | sed -n 's/^Server String: //p' | sed 's/^unix://')"
 export PULSE_COOKIE="$HOME/.config/pulse/cookie"
 openbox >evidence/wm.log 2>&1 &
+export ZED_ALLOW_EMULATED_GPU=1
 export HOME="$(mktemp -d)"
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_CONFIG_HOME="$HOME/.config"
@@ -24,7 +25,8 @@ for mode in tar appimage; do
   if [ "$mode" = appimage ]; then bin="$PWD/squashfs-root/AppRun"; fi
   "$bin" >"evidence/$mode.log" 2>&1 &
   pid=$!
-  sleep 8
+  sleep 12
+  find "$HOME" squashfs-root -name mvt-error.log -exec tail -15 {} \;
   if ! kill -0 "$pid"; then tail -20 "evidence/$mode.log"; continue; fi
   xdotool search --onlyvisible --pid "$pid" getwindowname %@ || true
   xwininfo -root -tree | head -30

@@ -7,12 +7,24 @@ permissions:
 jobs:
   runtime:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity
+          sudo apt-get install -y xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libxcb-xkb-dev libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev libfontconfig1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          cache-targets: true
+      - run: |
+          mkdir -p evidence
+          export CARGO_PROFILE_DEV_DEBUG=0
+          cargo build -j 3
+          cp Cargo.lock evidence/
+          cargo test -j 3 | tee evidence/tests.txt
+        shell: bash
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -21,6 +33,8 @@ jobs:
           tar xf *.tar.gz -C package
           chmod +x *.AppImage
           ./*.AppImage --appimage-extract >/dev/null
+          cp target/debug/mvt-music-station package/mvt-music-station
+          cp target/debug/mvt-music-station squashfs-root/usr/bin/mvt-music-station
           pulseaudio --start
           xvfb-run -a -s '-screen 0 1440x960x24' bash .github/linux-test.sh
       - if: always()

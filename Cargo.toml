@@ -33,6 +33,9 @@ kakasi = "0.1.0"
 rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
 tiniestsegmenter = "0.3.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["x11", "wayland"] }
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 
