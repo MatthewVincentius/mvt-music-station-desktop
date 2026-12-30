@@ -1,9 +1,12 @@
 set -eu
+export PULSE_SERVER="unix:$(pactl info | sed -n 's/^Server String: //p' | sed 's/^unix://')"
+export PULSE_COOKIE="$HOME/.config/pulse/cookie"
 openbox >evidence/wm.log 2>&1 &
 export HOME="$(mktemp -d)"
 export XDG_DATA_HOME="$HOME/.local/share"
 export XDG_CONFIG_HOME="$HOME/.config"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME/com.mvt.music.station"
+echo "pcm.!default { type pulse }" > "$HOME/.asoundrc"
 bash package/install.sh
 bin="$HOME/.local/bin/mvt-music-station"
 test -x "$bin"
@@ -24,9 +27,11 @@ for mode in tar appimage; do
   sleep 8
   if ! kill -0 "$pid"; then tail -20 "evidence/$mode.log"; continue; fi
   xdotool search --onlyvisible --pid "$pid" getwindowname %@ || true
-  wid=$(xdotool search --onlyvisible --name 'MVT Music Station' | head -1)
+  xwininfo -root -tree | head -30
+  import -window root evidence/$mode-start.png
+  wid=$(xdotool getactivewindow || true)
   if [ -n "$wid" ]; then
-    xdotool windowactivate --sync "$wid"
+    timeout 5 xdotool windowactivate --sync "$wid"
     xdotool key alt+F10
     sleep 2
     import -window root evidence/$mode-home.png
@@ -42,13 +47,13 @@ for mode in tar appimage; do
     second=$!
     sleep 4
     echo "Visible windows:"
-    xdotool search --onlyvisible --name 'MVT Music Station' | wc -l
+    xwininfo -root -tree | head -20
     kill "$second" || true
     xdotool windowactivate "$wid" key alt+F4 || true
     sleep 2
     ps -p "$pid" -o rss,pcpu,comm || true
   fi
-  kill "$pid" || true
+  kill -9 "$pid" || true
   wait "$pid" || true
 done
 bash package/uninstall.sh

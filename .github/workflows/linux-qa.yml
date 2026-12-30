@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio imagemagick zenity
+          sudo apt-get install -y xvfb openbox xdotool mesa-vulkan-drivers libxcb-xkb1 libxkbcommon-x11-0 ffmpeg yt-dlp pulseaudio libasound2-plugins x11-utils imagemagick zenity
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
