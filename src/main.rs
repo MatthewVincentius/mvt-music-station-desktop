@@ -8,6 +8,7 @@ pub mod images;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod logger;
+pub mod playback_policy;
 #[cfg(windows)]
 mod startup;
 #[cfg(target_os = "linux")]

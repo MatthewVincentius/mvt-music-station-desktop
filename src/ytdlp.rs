@@ -1,4 +1,5 @@
 use crate::models::Track;
+use crate::playback_policy::PlaybackFailure;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -342,7 +343,10 @@ pub fn download_audio(vid: &str, cookies_opt: Option<&PathBuf>) -> Result<PathBu
     let msg = first.to_ascii_lowercase();
     let auth =
         msg.contains("sign in") || msg.contains("login required") || msg.contains("private video");
-    if msg.contains("video has been removed")
+    // An unavailable format or explicit source refusal is terminal; do not
+    // keep trying alternate requests to override that decision.
+    if PlaybackFailure::classify(&first).terminal()
+        || msg.contains("video has been removed")
         || (auth && cookies_opt.is_none())
         || msg.contains("429")
     {

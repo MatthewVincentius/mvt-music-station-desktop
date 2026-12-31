@@ -5,6 +5,7 @@ mod lyric_edits;
 mod scroll;
 mod offline;
 use crate::audio::AudioEngine;
+use crate::playback_policy::{PlaybackFailure,PlaybackGeneration};
 use crate::backend::{db, lyrics, spotify, youtube, ytmusic};
 use crate::images::ThumbLoader;
 use crate::models::{HomeData, Playlist, Track, YTMusicShelfItem as ShelfItem};
@@ -279,10 +280,11 @@ enum AppEvent {
     HomeLoaded(u64, HomeData, bool, bool, bool, bool),
     SearchDone(Vec<Track>, Vec<Track>),
     YtmListLoaded(String, String, Vec<Track>),
-    AudioReady { track: Track, path: PathBuf },
-    AudioFailed(String),
+    AudioReady { generation:u64, track: Track, path: PathBuf },
+    AudioFailed { generation:u64, track_key:String, failure:PlaybackFailure },
     CheckSession(PathBuf),
-    UrlResolved(Vec<Track>),
+    UrlResolved { generation:u64, tracks:Vec<Track> },
+    UrlFailed { generation:u64, failure:PlaybackFailure },
     AutoplayLoaded(Vec<Track>),
     GuideDone(Arc<AtomicBool>, Result<Option<lyrics::LyricsResult>,String>, Vec<String>),
     Downloaded(Track,Result<PathBuf,String>),
@@ -389,6 +391,8 @@ pub struct MvtApp {
     was_np_queue_visible: bool,
     is_loading_audio: bool,
     is_playing: bool,
+    playback_generation: PlaybackGeneration,
+    playback_failure: Option<PlaybackFailure>,
     current_sec: f64,
     current_dur: f64,
     last_sec_int: i64,
@@ -622,6 +626,8 @@ impl MvtApp {
             was_np_queue_visible: false,
             is_loading_audio: false,
             is_playing: false,
+            playback_generation: PlaybackGeneration::default(),
+            playback_failure: None,
             current_sec: 0.0,
             current_dur: restored_dur,
             last_sec_int: -1,
@@ -998,11 +1004,15 @@ impl MvtApp {
                     self.ytm_browse_sub = sub;
                     self.ytm_browse_tracks = list;
                 }
-                AppEvent::AudioReady { track, path } => {
+                AppEvent::AudioReady { generation, track, path } => {
+                    if !self.playback_generation.accepts(generation,
+                        self.current_track().map(|tr| tr.track_key.as_str()), &track.track_key) {
+                        continue;
+                    }
                     self.is_loading_audio = false;
+                    self.playback_failure = None;
                     let vol = if self.is_muted { 0.0 } else { self.volume };
                     let vid = track.youtube_id.clone().unwrap_or_default();
-                    if !self.current_track().is_some_and(|tr| tr.track_key == track.track_key) { continue; }
                     self.guide.audio = Some((track.clone(), path.clone()));
                     self.audio.play_file(path, vid, vol);
                     self.is_playing = true;
@@ -1040,10 +1050,22 @@ impl MvtApp {
                         self.spawn_load_home();
                     }
                 }
-                AppEvent::AudioFailed(msg) => {
+                AppEvent::AudioFailed { generation, track_key, failure } => {
+                    if !self.playback_generation.accepts(generation,
+                        self.current_track().map(|tr| tr.track_key.as_str()), &track_key) {
+                        continue;
+                    }
                     self.is_loading_audio = false;
                     self.is_playing = false;
-                    self.set_toast(if self.lang == "en" { format!("Failed to play: {}", msg) } else { format!("Gagal memutar: {}", msg) }, true);
+                    self.playback_failure = Some(failure);
+                    self.guide.audio = None;
+                    self.audio.stop();
+                    self.set_toast(failure.message(self.lang=="en"),true);
+                }
+                AppEvent::UrlFailed { generation, failure } => {
+                    if !self.playback_generation.current(generation) { continue; }
+                    self.is_loading_audio = false;
+                    self.set_toast(failure.message(self.lang=="en"),true);
                 }
                 AppEvent::TrayTogglePlay => {
                     self.toggle_play();
@@ -1061,7 +1083,8 @@ impl MvtApp {
                     let _ = std::fs::remove_file(std::env::temp_dir().join("mvt-audio.log"));
                     std::process::exit(0);
                 }
-                AppEvent::UrlResolved(tracks) => {
+                AppEvent::UrlResolved { generation, tracks } => {
+                    if !self.playback_generation.current(generation) { continue; }
                     self.is_loading_audio = false;
                     if let Some(first) = tracks.first().cloned() {
                         let n = tracks.len();
@@ -1219,13 +1242,19 @@ impl MvtApp {
         }
 
         let snap = self.audio.snapshot();
-        if let Some(err) = snap.error {
+        let current_loaded=self.current_track().is_some_and(|tr|
+            self.guide.audio.as_ref().is_some_and(|(loaded,_)| loaded.track_key==tr.track_key));
+        if snap.error.is_some() {
             self.audio.clear_error();
-            self.is_playing = false;
-            self.set_toast(err, true);
-            dirty = true;
+            if current_loaded && !self.is_loading_audio {
+                self.is_playing=false;
+                self.playback_failure=Some(PlaybackFailure::LocalMedia);
+                self.set_toast(PlaybackFailure::LocalMedia.message(self.lang=="en"),true);
+                dirty=true;
+            }
         }
-        if snap.duration_sec > 0.0 && (snap.duration_sec - self.current_dur).abs() > 0.5 {
+        if current_loaded && !self.is_loading_audio && self.playback_failure.is_none() &&
+            snap.duration_sec > 0.0 && (snap.duration_sec - self.current_dur).abs() > 0.5 {
             self.current_dur = snap.duration_sec;
             if let Some(idx) = self.queue_index {
                 if let Some(tr) = self.queue.get_mut(idx) {
@@ -1236,7 +1265,8 @@ impl MvtApp {
             }
             dirty = true;
         }
-        if !snap.pending_start && !self.is_loading_audio && snap.is_playing != self.is_playing {
+        if current_loaded && self.playback_failure.is_none() && !snap.pending_start &&
+            !self.is_loading_audio && snap.is_playing != self.is_playing {
             self.is_playing = snap.is_playing;
             dirty = true;
         }
@@ -1281,7 +1311,8 @@ impl MvtApp {
             }
             dirty = true;
         }
-        if snap.finished && !snap.pending_start {
+        if current_loaded && self.playback_failure.is_none() && !self.is_loading_audio &&
+            snap.finished && !snap.pending_start {
             self.audio.clear_finished();
             self.handle_next();
             dirty = true;
@@ -1783,6 +1814,7 @@ impl MvtApp {
             || lower.starts_with("spotify:track:")
             || lower.starts_with("spotify:playlist:")
         {
+            let generation=self.playback_generation.begin();
             self.is_loading_audio = true;
             self.set_toast(self.tr("Memuat tautan Spotify...", "Loading Spotify link..."), false);
             let tx = self.tx.clone();
@@ -1802,15 +1834,13 @@ impl MvtApp {
                 .await
                 {
                     Ok((_name, tracks)) if !tracks.is_empty() => {
-                        let _ = tx.send(AppEvent::UrlResolved(tracks));
+                        let _ = tx.send(AppEvent::UrlResolved { generation, tracks });
                     }
                     Ok(_) => {
-                        let _ = tx.send(AppEvent::AudioFailed(
-                            "Lagu atau playlist Spotify kosong.".into(),
-                        ));
+                        let _ = tx.send(AppEvent::UrlFailed { generation, failure:PlaybackFailure::Unavailable });
                     }
                     Err(e) => {
-                        let _ = tx.send(AppEvent::AudioFailed(e));
+                        let _ = tx.send(AppEvent::UrlFailed { generation, failure:PlaybackFailure::classify(&e) });
                     }
                 }
             });
@@ -1819,6 +1849,7 @@ impl MvtApp {
         if (lower.starts_with("http://") || lower.starts_with("https://"))
             && (lower.contains("youtube.com") || lower.contains("youtu.be"))
         {
+            let generation=self.playback_generation.begin();
             self.is_loading_audio = true;
             self.set_toast(self.tr("Memuat URL YouTube...", "Loading YouTube URL..."), false);
             let tx = self.tx.clone();
@@ -1826,10 +1857,10 @@ impl MvtApp {
             self.search_query.clear();
             std::thread::spawn(move || match ytdlp::resolve_youtube_url(&q, cp.as_ref()) {
                 Ok(list) => {
-                    let _ = tx.send(AppEvent::UrlResolved(list));
+                    let _ = tx.send(AppEvent::UrlResolved { generation, tracks:list });
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::AudioFailed(e));
+                    let _ = tx.send(AppEvent::UrlFailed { generation, failure:PlaybackFailure::classify(&e) });
                 }
             });
             return;
@@ -2213,8 +2244,9 @@ impl MvtApp {
     }
 
     fn start_play_track(&mut self, track: Track) {
-        static LOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let my_gen = LOAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let my_gen = self.playback_generation.begin();
+        let generation_gate = self.playback_generation.clone();
+        self.playback_failure = None;
         self.reset_guide();
 
         // Hentikan lagu sebelumnya segera agar tidak terus terputar di bawah judul lagu baru
@@ -2239,8 +2271,8 @@ impl MvtApp {
         tokio_rt().spawn(async move {
             let mut tr = track;
             if local.is_file(){
-                if LOAD_GEN.load(Ordering::SeqCst)==my_gen {
-                    let _=tx.send(AppEvent::AudioReady{track:tr,path:local});
+                if generation_gate.current(my_gen) {
+                    let _=tx.send(AppEvent::AudioReady{generation:my_gen,track:tr,path:local});
                 }
                 return;
             }
@@ -2253,7 +2285,7 @@ impl MvtApp {
                 _ => {
                     let q = format!("{} {}", tr.title, tr.artist);
                     let list = youtube::search_youtube(&http, &q, &yt_key, 1).await;
-                    if LOAD_GEN.load(Ordering::SeqCst) != my_gen {
+                    if !generation_gate.current(my_gen) {
                         return;
                     }
                     if let Some(first) = list.first() {
@@ -2261,8 +2293,8 @@ impl MvtApp {
                         tr.youtube_id = Some(v.clone());
                         v
                     } else {
-                        let _ =
-                            tx.send(AppEvent::AudioFailed("Video YouTube tidak ditemukan.".into()));
+                        let _ = tx.send(AppEvent::AudioFailed { generation:my_gen,
+                            track_key:tr.track_key.clone(),failure:PlaybackFailure::Unavailable });
                         return;
                     }
                 }
@@ -2271,18 +2303,19 @@ impl MvtApp {
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
-            if LOAD_GEN.load(Ordering::SeqCst) != my_gen {
+            if !generation_gate.current(my_gen) {
                 return;
             }
             match res {
                 Ok(path) => {
-                    let _ = tx.send(AppEvent::AudioReady { track: tr, path });
+                    let _ = tx.send(AppEvent::AudioReady { generation:my_gen, track:tr, path });
                 }
                 Err(e) => {
                     if check_expiry && e.to_ascii_lowercase().contains("sign in"){
                         let _=tx.send(AppEvent::CheckSession(session));
                     }
-                    let _ = tx.send(AppEvent::AudioFailed(e));
+                    let _ = tx.send(AppEvent::AudioFailed { generation:my_gen,
+                        track_key:tr.track_key.clone(),failure:PlaybackFailure::classify(&e) });
                 }
             }
         });
@@ -2295,8 +2328,32 @@ impl MvtApp {
         if self.is_loading_audio {
             return;
         }
+        if let Some(failure)=self.playback_failure {
+            // Explicit retry can reopen an already-owned local recording,
+            // but never silently repeat a terminal provider request.
+            if let Some((loaded,path))=self.guide.audio.clone() {
+                if loaded.track_key==cur.track_key && path.is_file() && failure.may_retry_local(true) {
+                    self.playback_failure=None;
+                    let vol=if self.is_muted {0.0}else{self.volume};
+                    self.audio.play_file(path,loaded.youtube_id.unwrap_or_default(),vol);
+                    return;
+                }
+            }
+            let local=self.db.lock().ok().map(|conn| offline::saved_path(&conn,&cur.track_key))
+                .is_some_and(|path| path.is_file());
+            if failure.may_retry_local(local) {
+                self.start_play_track(cur);
+            } else {
+                self.set_toast(failure.message(self.lang=="en"),true);
+            }
+            return;
+        }
         if self.restored_unloaded {
             self.start_play_track(cur);
+            return;
+        }
+        if !self.guide.audio.as_ref().is_some_and(|(tr,path)|
+            tr.track_key==cur.track_key && path.is_file()) {
             return;
         }
         if self.is_playing {
@@ -2545,7 +2602,11 @@ impl MvtApp {
         if idx >= self.queue.len() {
             return;
         }
-        if self.queue_index == Some(idx) { self.reset_guide(); }
+        if self.queue_index == Some(idx) {
+            self.playback_generation.begin();
+            self.playback_failure=None;
+            self.reset_guide();
+        }
         let removed = self.queue.remove(idx);
         if self.queue.is_empty() {
             self.queue_index = None;
