@@ -367,6 +367,84 @@ fn validate_readings(lines: &mut [LyricLine], kana: &[KanaSegment]) {
     }
 }
 
+mod multiscript;
+
+fn japanese_script(text:&str)->bool {
+    text.chars().any(|c|matches!(c as u32,0x3040..=0x30ff))
+}
+
+// Aggregate evidence from complete, uncorrupted Whisper segments. Individual
+// tokens can split UTF-8 code units; use valid segment text only if its own
+// offsets and confidence are bounded, never invent missing transcription.
+fn segment_piece(seg:&serde_json::Value,base:f64)->(Option<multiscript::Piece>,bool) {
+    let text=seg["text"].as_str().unwrap_or("");
+    let mut sum=0.; let mut count=0usize; let mut fragmented=false;
+    let mut usable=0usize;
+    for token in seg["tokens"].as_array().into_iter().flatten(){
+        let t=token["text"].as_str().unwrap_or("");
+        if t.starts_with("[_"){continue}
+        if t.contains('\u{fffd}'){fragmented=true;}
+        if let Some(p)=token["p"].as_f64().filter(|p|p.is_finite()&&*p>=0.&&*p<=1.) {
+            sum+=p; count+=1;
+            if p>=0.12&&!t.contains('\u{fffd}') {usable+=norm(t).count();}
+        }
+    }
+    let n=norm(text).count();
+    // This fallback is specific to Unicode token loss, not a way to bypass
+    // poor transcript confidence or create speech where none was recognized.
+    if text.chars().any(|c|c as u32>0x024f&&c.is_alphabetic())&&usable*2<n {
+        fragmented=true;
+    }
+    let full = if count>0 {
+        seg["offsets"]["from"].as_f64().zip(seg["offsets"]["to"].as_f64())
+            .and_then(|(a,b)|multiscript::complete_piece(text,a/1000.,b/1000.,base,sum/count as f64))
+    }else{None};
+    (full,fragmented)
+}
+
+fn compare_timing(lines:&mut [LyricLine],pieces:&[multiscript::Piece],duration:f64,ja:bool,stop:&AtomicBool)->Result<()> {
+    check(stop)?;
+    let current:Vec<_>=lines.iter().map(|l|multiscript::Timing{start:l.time_sec,end:l.end_sec}).collect();
+    let original:Vec<_>=lines.iter().map(|l|l.text.as_str()).collect();
+    let native=multiscript::propose(&original,&current,pieces,duration);
+    check(stop)?;
+    let other=if ja{
+        // Contextual romaji is used for comparison only. Display strings,
+        // native script and phonetic evidence are never assigned here.
+        let latin=lyrics::latin(lines);
+        let text:Vec<_>=latin.iter().map(String::as_str).collect();
+        let transcript:Vec<_>=pieces.iter().map(|p|multiscript::Piece {
+            text:lyrics::to_romaji_line(&p.text),start:p.start,end:p.end,
+        }).collect();
+        Some(multiscript::propose(&text,&current,&transcript,duration))
+    }else{None};
+    check(stop)?;
+    let evidence=match (native,other) {
+        (Ok((a,ae)),Some(Ok((b,be))))=>{
+            // Independent successful views must not contradict each other.
+            if a.iter().zip(&b).any(|(x,y)|x.start.zip(y.start).is_some_and(|(x,y)|(x-y).abs()>0.85)){
+                crate::logger::log_info("AI_ALIGN",&format!("comparison conflict: native anchors {}/{}; alternate anchors {}/{}",ae.anchors,ae.total,be.anchors,be.total));
+                return Err("Conflicting vocal anchors. Previous lyrics kept.".into());
+            }
+            if be.anchors>ae.anchors{Ok((b,be))}else{Ok((a,ae))}
+        }
+        (Ok(v),_)=>Ok(v),
+        (_,Some(Ok(v)))=>Ok(v),
+        (Err(a),Some(Err(b)))=>Err(if a.anchors>=b.anchors{a}else{b}),
+        (Err(a),None)=>Err(a)
+    };
+    let (next,e)=match evidence{
+        Ok(v)=>v,
+        Err(e)=>{
+            crate::logger::log_info("AI_ALIGN",&format!("comparison rejected: anchors {}/{}; view {}; insufficient or inconsistent timing evidence",e.anchors,e.total,e.method));
+            return Err("No reliable match".into());
+        }
+    };
+    for (l,t) in lines.iter_mut().zip(next){l.time_sec=t.start;l.end_sec=t.end;}
+    crate::logger::log_info("AI_ALIGN",&format!("comparison accepted: anchors {}/{}; method {}",e.anchors,e.total,e.method));
+    Ok(())
+}
+
 pub fn analyze(
     path: PathBuf,
     duration: f64,
@@ -386,13 +464,21 @@ pub fn analyze(
     trim_working_set();
     let mut working=SyncBudget::start()?;
     let mut lang = lyrics::language(&data.lines);
-    if data.source == "Tersimpan"
-        && matches!(lang, "auto" | "en")
-        && lyrics::looks_like_romaji(&data.lines)
-    {
-        lang = "ja";
+    let korean_text=data.lines.iter().any(|l|multiscript::hangul(&l.text));
+    let japanese_text=data.lines.iter().any(|l|japanese_script(&l.text));
+    let korean_latin=multiscript::korean_markers(data.lines.iter().map(|l|l.text.as_str()));
+    let japanese_latin=lyrics::looks_like_romaji(&data.lines);
+    if matches!(lang,"auto"|"en") {
+        if korean_latin {lang="ko";}
+        else if japanese_latin {lang="ja";}
     }
-
+    crate::logger::log_info("AI_ALIGN",&format!(
+        "input script: hangul {}; kana {}; Korean Latin evidence {}; Japanese Latin evidence {}; recognizer language {}; cues {}; timed {}; requested duration {:.1}s",
+        korean_text,japanese_text,korean_latin,japanese_latin,lang,data.lines.len(),
+        data.lines.iter().filter(|l|l.time_sec.is_some()).count(),duration));
+    let mut pieces=Vec::new();
+    let mut fragmented_segments=0usize;
+    let mut fallback_segments=0usize;
     let mut kana = Vec::new();
     let mut heard = vec![];
     let mut live = live::Recording::default();
@@ -431,11 +517,26 @@ pub fn analyze(
         let v = whisper_json(&raw)?;
         live.capture(&v, start as f64);
         for seg in v["transcription"].as_array().ok_or("AI JSON")? {
+            let (piece,fragmented)=segment_piece(seg,start as f64);
+            if fragmented{fragmented_segments+=1;}
+            if let Some(ref p)=piece{
+                if fragmented&&p.end>start as f64+onset{
+                    // Whole valid segment timestamps are approximate, but
+                    // preferable to malformed UTF-8 token character evidence.
+                    let cs:Vec<_>=norm(&p.text).collect();
+                    let len=cs.len();
+                    heard.extend(cs.into_iter().enumerate().map(|(i,c)|(
+                        c,(p.start+(p.end-p.start)*i as f64/len as f64).max(start as f64+onset))));
+                    fallback_segments+=1;
+                }
+            }
+            if let Some(p)=piece{pieces.push(p);}
             if lang == "ja" {
                 if let Some(cue) = phonetic_segment(seg, start as f64) {
                     kana.push(cue);
                 }
             }
+            if fragmented {continue}
             for token in seg["tokens"].as_array().into_iter().flatten() {
                 let text = token["text"].as_str().unwrap_or("");
                 let Some(ms) = token["offsets"]["from"].as_f64() else {
@@ -452,6 +553,31 @@ pub fn analyze(
         }
     }
     check(&stop)?;
+    pieces.sort_by(|a,b|a.start.total_cmp(&b.start));
+    let heard_korean=pieces.iter().any(|p|multiscript::hangul(&p.text));
+    let heard_japanese=pieces.iter().any(|p|japanese_script(&p.text));
+    crate::logger::log_info("AI_ALIGN",&format!(
+        "transcript aggregate: valid spans {}; fragmented spans {}; whole-segment fallback {}; token characters {}; Korean {}; Japanese {}",
+        pieces.len(),fragmented_segments,fallback_segments,heard.len(),heard_korean,heard_japanese));
+    let korean=korean_text||lang=="ko"||(matches!(lang,"auto"|"en")&&heard_korean);
+    let japanese=!korean&&(japanese_text||lang=="ja"||(matches!(lang,"auto"|"en")&&heard_japanese));
+    if korean||japanese {
+        let mut revised=data.lines.clone();
+        match compare_timing(&mut revised,&pieces,duration,japanese,&stop) {
+            Ok(())=>{
+                data.lines=revised;
+                data.synced=true;
+                if data.source!="Tersimpan"{data.source="Whisper".into();}
+                return Ok(data)
+            }
+            Err(e) if e!="No reliable match"=>return Err(e),
+            // For Japanese preserve established contextual timing/reading
+            // behavior as fallback; Korean never uses Japanese phonetics.
+            Err(e) if korean=>return Err(e),
+            Err(_)=>crate::logger::log_info("AI_ALIGN","Japanese comparison insufficient; using existing contextual alignment"),
+        }
+    }
+    let japanese_previous=japanese.then(||data.lines.clone());
     if data.source == "Tersimpan" {
         if lang == "ja" || lang == "en" || lang == "auto" {
             live.custom(&mut data.lines, &stop)?;
@@ -473,6 +599,18 @@ pub fn analyze(
         data.lines = live.sync(&data.lines, &stop)?;
     } else {
         align(&mut data.lines, &heard)?;
+    }
+    if let Some(previous)=japanese_previous{
+        let was_plain=previous.iter().filter(|l|!l.text.trim().is_empty()).all(|l|l.time_sec.is_none());
+        let identity=previous.len()==data.lines.len()&&previous.iter().zip(&data.lines).all(|(a,b)|
+            a.text==b.text&&a.display==b.display&&
+            ((a.time_sec.is_none()&&!was_plain)||b.time_sec.is_some()||a.text.trim().is_empty()));
+        let ordered=data.lines.iter().filter_map(|l|l.time_sec).try_fold(-1.,|last,t|
+            (t.is_finite()&&t>=0.&&t<duration&&t>last).then_some(t)).is_some();
+        if !identity||!ordered{
+            crate::logger::log_info("AI_ALIGN","Japanese fallback rejected: changed lyric identity, lost cue, or invalid timing");
+            return Err("No reliable match".into())
+        }
     }
     if lang == "ja" {
         kana.sort_by(|a,b| a.start.total_cmp(&b.start));
