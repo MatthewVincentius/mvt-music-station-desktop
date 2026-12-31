@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
-    tags: [ "v*" ]
+    tags: [ "v*", "!v4.1.3" ]
 
 permissions:
   contents: write
