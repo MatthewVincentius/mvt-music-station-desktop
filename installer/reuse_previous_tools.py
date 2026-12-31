@@ -9,7 +9,7 @@ import struct
 import zipfile
 from pathlib import Path
 
-PREVIOUS_SHA = "526f33d2e5731e5532e49360ee8326e27a4414d14bc0568d16bb3821d82c497d"
+PREVIOUS_SHA = "c9b0785f819d56d5e5ffc70446deaec020529e1a2a4dc3f3b3b3e5c986638aa9"
 TOOLS = ("bin/yt-dlp.exe", "bin/ffmpeg.exe")
 
 

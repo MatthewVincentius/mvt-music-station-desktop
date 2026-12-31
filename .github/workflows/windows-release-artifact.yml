@@ -1,13 +1,13 @@
-name: Windows 4.1.3 verified installer artifact
+name: Windows 4.1.4 verified installer artifact
 on:
   push:
-    branches: [fix/desktop-playback-memory-412, fix/korean-timing-413]
+    branches: [fix/korean-timing-413]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build-windows:
-    if: github.ref_name == 'fix/desktop-playback-memory-412' || github.ref_name == 'fix/korean-timing-413'
+    if: github.ref_name == 'fix/korean-timing-413'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -56,9 +56,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $old = "$env:RUNNER_TEMP/previous-romaji-setup.exe"
-          Invoke-WebRequest -Uri "https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.2/MVT-Music-Station-4.1.2-Romaji-Setup.exe" -OutFile $old
-          $expected = '526f33d2e5731e5532e49360ee8326e27a4414d14bc0568d16bb3821d82c497d'
+          $old = "$env:RUNNER_TEMP/previous-verified-setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/MatthewVincentius/mvt-music-station-desktop/releases/download/v4.1.3/MVT-Music-Station-4.1.3-Setup.exe" -OutFile $old
+          $expected = 'c9b0785f819d56d5e5ffc70446deaec020529e1a2a4dc3f3b3b3e5c986638aa9'
           if ((Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash.ToLower() -ne $expected) { throw 'Previous installer checksum mismatch' }
           New-Item -ItemType Directory -Path 'installer/stage' -ErrorAction Stop | Out-Null
           Copy-Item -LiteralPath 'target/release/mvt-music-station.exe' -Destination 'installer/stage/mvt-music-station.exe'
@@ -78,15 +78,15 @@ jobs:
           python installer/reuse_previous_tools.py verify target/release/mvt-setup.exe installer/payload.zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path 'verified-dist' | Out-Null
-          $name=if ($env:GITHUB_REF_NAME -eq 'fix/korean-timing-413') {'MVT-Music-Station-4.1.3-Timing-Test-Setup.exe'} else {'MVT-Music-Station-4.1.3-Setup.exe'}
+          $name='MVT-Music-Station-4.1.4-Setup.exe'
           Copy-Item -LiteralPath 'target/release/mvt-setup.exe' -Destination "verified-dist/$name"
           $v=(Get-Content Cargo.toml | Select-String '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $iv=(Get-Content installer/Cargo.toml | Select-String '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if ($v -ne '4.1.3' -or $iv -ne '4.1.3') { throw 'Unexpected app or installer version' }
+          if ($v -ne '4.1.4' -or $iv -ne '4.1.4') { throw 'Unexpected app or installer version' }
           $hash=(Get-FileHash -LiteralPath "verified-dist/$name" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content -LiteralPath 'verified-dist/SHA256SUMS.txt' -Encoding ascii
           $sig=(Get-AuthenticodeSignature -LiteralPath "verified-dist/$name").Status.ToString()
-          $oldSig=(Get-AuthenticodeSignature -LiteralPath "$env:RUNNER_TEMP/previous-romaji-setup.exe").Status.ToString()
+          $oldSig=(Get-AuthenticodeSignature -LiteralPath "$env:RUNNER_TEMP/previous-verified-setup.exe").Status.ToString()
           if ($oldSig -eq 'Valid' -and $sig -ne 'Valid') { throw 'Previous installer was signed; this installer is not' }
           $payload=(Get-Content -LiteralPath installer/payload-verification.json -Raw | ConvertFrom-Json)
           [pscustomobject]@{
@@ -103,7 +103,7 @@ jobs:
           Get-Content -LiteralPath 'verified-dist/BUILD-VERIFICATION.json'
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref_name == 'fix/korean-timing-413' && 'desktop-windows-4.1.3-timing-test-installer' || 'desktop-windows-4.1.3-verified-installer' }}
+          name: desktop-windows-4.1.4-verified-installer
           path: verified-dist/
           if-no-files-found: error
           retention-days: 30
