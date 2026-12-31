@@ -76,6 +76,14 @@ impl MvtApp {
             return;
         }
         let ai = self.guide.ai;
+        if ai && !self.current_track().is_some_and(|current|
+            self.lyrics_key==current.track_key && self.guide.audio.as_ref()
+                .is_some_and(|(loaded,_)|loaded.track_key==current.track_key)) {
+            self.guide.running=false;
+            self.guide.ai=false;
+            self.lyrics_loading=false;
+            return;
+        }
         self.guide.running = false;
         self.lyrics_loading = false;
         self.guide.ai = false;
@@ -131,6 +139,12 @@ impl MvtApp {
         let Some(data) = self.lyrics_data.clone() else {
             return;
         };
+        if !path.is_file() || !self.current_track().is_some_and(|current|
+            current.track_key==track.track_key && self.lyrics_key==current.track_key) {
+            self.set_toast(self.tr("Pilih lirik lagu yang sedang diputar sebelum AI Sync.",
+                "Open the current track's lyrics before AI Sync."),true);
+            return;
+        }
         self.guide.cancel();
         self.guide.stop = Arc::default();
         self.guide.ai = true;

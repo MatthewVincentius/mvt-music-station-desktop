@@ -137,51 +137,109 @@ pub async fn setup(client: &Client, stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+mod budget;
+use budget::{BudgetStop,WorkBudget,MIB,DEFAULT_LIMIT,START_FREE};
+
 #[cfg(target_os = "linux")]
-fn over_budget(child: &std::process::Child) -> bool {
-    fn rss(pid: u32) -> usize {
-        fs::read_to_string(format!("/proc/{pid}/status")).ok()
-            .and_then(|status| status.lines().find_map(|line| {
+fn combined_rss(child:&std::process::Child)->Option<usize> {
+    fn rss(pid:u32)->Option<usize> {
+        fs::read_to_string(format!("/proc/{pid}/status")).ok()?
+            .lines().find_map(|line| {
                 line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<usize>().ok()
-            })).unwrap_or_default() * 1024
+            }).and_then(|n|n.checked_mul(1024))
     }
-    let total = rss(std::process::id()) + rss(child.id());
-    #[cfg(test)]
-    TEST_PEAK.fetch_max(total, Ordering::Relaxed);
-    total > 148 * 1024 * 1024
+    rss(std::process::id())?.checked_add(rss(child.id())?)
+}
+#[cfg(target_os = "linux")]
+fn available_ram()->Option<usize> {
+    fs::read_to_string("/proc/meminfo").ok()?.lines().find_map(|line|
+        line.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<usize>().ok()
+    ).and_then(|n|n.checked_mul(1024))
 }
 
 #[cfg(windows)]
-fn over_budget(child: &std::process::Child) -> bool {
+fn combined_rss(child:&std::process::Child)->Option<usize> {
     use std::os::windows::io::AsRawHandle;
     #[repr(C)]
     #[derive(Default)]
     struct Counters {
-        size: u32,
-        faults: u32,
-        peak: usize,
-        working: usize,
-        rest: [usize; 6],
+        size:u32,
+        faults:u32,
+        peak:usize,
+        working:usize,
+        rest:[usize;6],
     }
-    #[link(name = "kernel32")]
+    #[link(name="kernel32")]
     extern "system" {
-        fn K32GetProcessMemoryInfo(h: isize, p: *mut Counters, n: u32) -> i32;
+        fn K32GetProcessMemoryInfo(h:isize,p:*mut Counters,n:u32)->i32;
     }
-    let rss = |h| unsafe {
-        let mut c = Counters::default();
-        if K32GetProcessMemoryInfo(h, &mut c, std::mem::size_of::<Counters>() as u32) == 0 {
-            return 0;
-        }
-        c.working
+    let rss=|handle| unsafe {
+        let mut c=Counters::default();
+        c.size=std::mem::size_of::<Counters>() as u32;
+        if K32GetProcessMemoryInfo(handle,&mut c,std::mem::size_of::<Counters>() as u32)==0 {
+            None
+        } else {Some(c.working)}
     };
-    let total = rss(-1) + rss(child.as_raw_handle() as isize);
-    #[cfg(test)]
-    TEST_PEAK.fetch_max(total, Ordering::Relaxed);
-    total > 148 * 1024 * 1024
+    rss(-1)?.checked_add(rss(child.as_raw_handle() as isize)?)
 }
+#[cfg(windows)]
+fn available_ram()->Option<usize> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        length:u32,
+        load:u32,
+        total_phys:u64,
+        avail_phys:u64,
+        total_page:u64,
+        avail_page:u64,
+        total_virtual:u64,
+        avail_virtual:u64,
+        avail_extended_virtual:u64,
+    }
+    #[link(name="kernel32")]
+    extern "system" {fn GlobalMemoryStatusEx(status:*mut Status)->i32;}
+    let mut data=Status::default();
+    data.length=std::mem::size_of::<Status>() as u32;
+    if unsafe{GlobalMemoryStatusEx(&mut data)}==0 {None}
+    else {usize::try_from(data.avail_phys).ok()}
+}
+#[cfg(not(any(windows,target_os="linux")))]
+fn combined_rss(_child:&std::process::Child)->Option<usize>{None}
+#[cfg(not(any(windows,target_os="linux")))]
+fn available_ram()->Option<usize>{None}
+
+struct SyncBudget(WorkBudget);
+impl SyncBudget {
+    fn start()->Result<Self>{
+        let available=available_ram();
+        let work=WorkBudget::for_sync(available).map_err(|reason|{
+            let msg=match reason{
+                BudgetStop::SystemLow=>format!("AI Sync: need at least {} MiB available RAM; currently {} MiB",
+                    START_FREE/MIB,available.unwrap_or_default()/MIB),
+                _=>"AI Sync: unable to measure available RAM safely".into(),
+            };
+            crate::logger::log_error("AI_SYNC",&msg);
+            msg
+        })?;
+        crate::logger::log_info("AI_SYNC",&format!(
+            "Explicit single-track sync: combined working-set cap {} MiB, available system RAM {} MiB",
+            work.limit()/MIB,available.unwrap_or_default()/MIB));
+        Ok(Self(work))
+    }
+}
+impl Drop for SyncBudget {
+    fn drop(&mut self){
+        crate::logger::log_info("AI_SYNC",&format!(
+            "Explicit sync finished/cancelled: peak combined working set {} MiB ({} bytes), temporary cap {} MiB ended; default {} MiB unchanged",
+            self.0.peak().div_ceil(MIB),self.0.peak(),self.0.limit()/MIB,DEFAULT_LIMIT/MIB));
+        trim_working_set();
+    }
+}
+
 #[cfg(test)]
 static TEST_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-fn run(mut cmd: Command, stop: &AtomicBool) -> Result<()> {
+fn run(mut cmd: Command, stop: &AtomicBool, budget:&mut WorkBudget) -> Result<()> {
     check(stop)?;
     #[cfg(windows)]
     {
@@ -206,19 +264,33 @@ fn run(mut cmd: Command, stop: &AtomicBool) -> Result<()> {
                 return Err(err(e));
             }
         }
-        #[cfg(any(windows, target_os = "linux"))]
-        let high = over_budget(&child);
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let high = false;
-        if high || stop.load(Ordering::Relaxed) || start.elapsed().as_secs() > 40 {
+        let total=combined_rss(&child);
+        #[cfg(test)]
+        TEST_PEAK.fetch_max(total.unwrap_or_default(),Ordering::Relaxed);
+        let available=if budget.explicit_sync(){available_ram()}else{None};
+        let observed=budget.observe(total,available);
+        // The child may exit between try_wait and the memory sample. Do not
+        // mistake successful process exit for an unavailable measurement.
+        if observed==Err(BudgetStop::MeasurementUnavailable) {
+            if let Ok(Some(status))=child.try_wait(){
+                return if status.success(){Ok(())}else{Err(format!("AI: {status}"))};
+            }
+        }
+        if observed.is_err() || stop.load(Ordering::Relaxed) || start.elapsed().as_secs() > 40 {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(if high {
-                "AI: RAM limit (148 MiB)"
-            } else {
-                "AI stopped"
+            let msg=match observed {
+                Err(BudgetStop::RamLimit)=>format!("AI: RAM limit ({} MiB)",budget.limit()/MIB),
+                Err(BudgetStop::SystemLow)=>"AI Sync: system available RAM too low; previous lyrics kept".into(),
+                Err(BudgetStop::MeasurementUnavailable)=>"AI Sync: memory measurement unavailable; previous lyrics kept".into(),
+                Ok(())=>"AI stopped".into(),
+            };
+            if budget.explicit_sync(){
+                crate::logger::log_error("AI_SYNC",&format!(
+                    "{}; peak combined working set {} MiB; limit {} MiB",
+                    msg,budget.peak().div_ceil(MIB),budget.limit()/MIB));
             }
-            .into());
+            return Err(msg);
         }
         std::thread::sleep(Duration::from_millis(35));
     }
@@ -312,6 +384,7 @@ pub fn analyze(
     let _scratch = Scratch(dir.clone());
     let ffmpeg = ytdlp::find_ffmpeg_path().ok_or("FFmpeg")?;
     trim_working_set();
+    let mut working=SyncBudget::start()?;
     let mut lang = lyrics::language(&data.lines);
     if data.source == "Tersimpan"
         && matches!(lang, "auto" | "en")
@@ -342,7 +415,7 @@ pub fn analyze(
             .args([
                 "-t", "10", "-vn", "-ac", "1", "-ar", "16000", "-y", "part.wav",
             ]);
-        run(decode, &stop)?;
+        run(decode, &stop,&mut working.0)?;
         if fs::metadata(dir.join("part.wav")).map_err(err)?.len() < 3200 {
             break;
         }
@@ -353,7 +426,7 @@ pub fn analyze(
             "-m", "tiny.bin", "-f", "part.wav", "-ojf", "-of", "part", "-t", "1", "-bs", "1",
             "-bo", "1", "-nf", "-ng", "-ac", "550", "-l", lang, "-ml", "32", "-sow",
         ]);
-        run(cli, &stop)?;
+        run(cli, &stop,&mut working.0)?;
         let raw = fs::read(dir.join("part.json")).map_err(err)?;
         let v = whisper_json(&raw)?;
         live.capture(&v, start as f64);
@@ -453,7 +526,7 @@ pub(super) fn video_lyrics(id: &str, duration: f64, stop: &AtomicBool) -> Option
         ])
         .arg(format!("https://www.youtube.com/watch?v={id}"));
     trim_working_set();
-    let status = run(cmd, stop);
+    let status = run(cmd, stop,&mut WorkBudget::standard());
     let raw = if status.is_ok() && file.metadata().ok().is_some_and(|m| m.len() < 2_000_000) {
         fs::read(&file).ok()
     } else {
@@ -722,7 +795,7 @@ mod tests {
     #[test]
     fn cancel_before_launch() {
         let stop = AtomicBool::new(true);
-        assert_eq!(run(Command::new("unused"), &stop).unwrap_err(), "Cancelled");
+        assert_eq!(run(Command::new("unused"), &stop,&mut WorkBudget::standard()).unwrap_err(), "Cancelled");
     }
     #[test]
     fn protect_complete_lrc_only_when_vocals_agree() {
