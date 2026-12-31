@@ -2,6 +2,7 @@ pub(crate) static UI_VISIBLE: AtomicBool = AtomicBool::new(true);
 mod align;
 mod guide;
 mod lyric_edits;
+mod lyric_edit_policy;
 mod scroll;
 mod offline;
 use crate::audio::AudioEngine;
@@ -2090,14 +2091,15 @@ impl MvtApp {
         self.lyrics_sel_anchor = None;
         self.lyrics_selecting = false;
 
-        let saved = self
-            .db
-            .lock()
-            .ok()
-            .and_then(|conn| db::get_custom_lyric(&conn, &key));
-        if let Some(text) = saved {
+        let recording=if self.guide.audio.as_ref().is_some_and(|(tr,_)|tr.track_key==key){self.guide.key()}else{String::new()};
+        let saved = self.db.lock().ok().and_then(|conn| db::get_custom_lyric(&conn,&key).map(|raw|{
+            let backup=db::get_setting(&conn,&lyric_edits::timing_key(&key));
+            (raw,backup)
+        }));
+        if let Some((text,backup)) = saved {
             if !text.trim().is_empty() {
-                let custom=Self::custom_lyrics_result(&text);
+                let custom=lyric_edits::restore_timing(&recording,&text,&backup)
+                    .unwrap_or_else(||Self::custom_lyrics_result(&text));
                 self.lyrics_loading = false;
                 self.guide.latin=lyrics::latin(&custom.lines);
                 self.lyrics_data=Some(custom.clone());
@@ -2157,7 +2159,11 @@ impl MvtApp {
     fn save_lyrics_edit(&mut self, track_key: &str) {
         self.guide.cancel();
         self.guide.ai=false;
-        let cache_key=self.guide.key();
+        // Never map timing from a different track or write its cache.
+        let current_editor=self.lyrics_key==track_key;
+        let cache_key=if self.guide.audio.as_ref().is_some_and(|(tr,_)|tr.track_key==track_key){
+            self.guide.key()
+        }else{String::new()};
         let normalized = self
             .lyrics_draft
             .replace("\r\n", "\n")
@@ -2165,7 +2171,8 @@ impl MvtApp {
         let trimmed = normalized.trim().to_string();
         if trimmed.is_empty() {
             if let Ok(conn) = self.db.lock() {
-                let _=db::set_setting(&conn,&cache_key,"");
+                if !cache_key.is_empty(){let _=db::set_setting(&conn,&cache_key,"");}
+                let _=db::set_setting(&conn,&lyric_edits::timing_key(track_key),"");
                 let _ = db::delete_custom_lyric(&conn, track_key);
             }
             self.editing_lyrics = false;
@@ -2182,13 +2189,19 @@ impl MvtApp {
         }
 
         let draft=Self::custom_lyrics_result(&trimmed);
-        let edited=self.lyrics_data.as_ref()
+        let edited=self.lyrics_data.as_ref().filter(|_|current_editor)
             .and_then(|old|lyric_edits::apply(old,draft.clone(),self.guide.original,false))
             .unwrap_or(draft);
+        crate::logger::log_info("AI_ALIGN",&format!(
+            "custom save: matched editor {}; cues {}; timed {}; sync {}; recording key present {}",
+            current_editor,edited.lines.len(),edited.lines.iter().filter(|l|l.time_sec.is_some()).count(),
+            edited.synced,!cache_key.is_empty()));
         let save_result=(||->Result<(),String>{
             let conn=self.db.lock().map_err(|e|e.to_string())?;
             let tx=conn.unchecked_transaction().map_err(|e|e.to_string())?;
             db::save_custom_lyric(&tx,track_key,&trimmed).map_err(|e|e.to_string())?;
+            let timing=lyric_edits::encode_timing(&cache_key,&trimmed,&edited).unwrap_or_default();
+            db::set_setting(&tx,&lyric_edits::timing_key(track_key),&timing).map_err(|e|e.to_string())?;
             if !cache_key.is_empty(){
                 let json=serde_json::to_string(&edited).map_err(|e|e.to_string())?;
                 db::set_setting(&tx,&cache_key,&json).map_err(|e|e.to_string())?;
@@ -2227,6 +2240,7 @@ impl MvtApp {
         }
         if let Ok(conn) = self.db.lock() {
             let _ = db::delete_custom_lyric(&conn, &track.track_key);
+            let _=db::set_setting(&conn,&lyric_edits::timing_key(&track.track_key),"");
         }
         self.editing_lyrics = false;
         self.lyrics_draft.clear();

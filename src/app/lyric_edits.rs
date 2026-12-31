@@ -11,6 +11,37 @@ pub(super) fn editor_text(data: &LyricsResult, latin: &[String], original: bool)
         .join("\n")
 }
 
+// Separate track-scoped backup for custom cue metadata. Raw text remains
+// the authoritative editable copy. Restore timing only for the same exact
+// playback identity and same saved draft, never across alternate recordings.
+#[derive(serde::Serialize,serde::Deserialize)]
+struct SavedTiming {
+    recording:String,
+    draft_sha256:String,
+    data:LyricsResult,
+}
+pub(super) fn timing_key(track:&str)->String{format!("custom-lyric-timing-v1:{track}")}
+fn draft_hash(raw:&str)->String{
+    use sha2::{Digest,Sha256};
+    Sha256::digest(raw.trim().as_bytes()).iter().map(|b|format!("{b:02x}")).collect()
+}
+fn valid_saved(data:&LyricsResult)->bool{
+    data.source=="Tersimpan"&&data.synced&&
+    data.lines.iter().any(|l|!l.text.trim().is_empty()&&l.time_sec.is_some())&&
+    data.lines.iter().filter_map(|l|l.time_sec).try_fold(-1.,|last,t|
+        (t.is_finite()&&t>=0.&&t>last).then_some(t)).is_some()
+}
+pub(super) fn encode_timing(recording:&str,raw:&str,data:&LyricsResult)->Option<String>{
+    if recording.is_empty()||raw.trim().is_empty()||!valid_saved(data){return None}
+    serde_json::to_string(&SavedTiming{recording:recording.into(),draft_sha256:draft_hash(raw),data:data.clone()}).ok()
+}
+pub(super) fn restore_timing(recording:&str,raw:&str,json:&str)->Option<LyricsResult>{
+    if recording.is_empty()||raw.trim().is_empty(){return None}
+    let saved:SavedTiming=serde_json::from_str(json).ok()?;
+    if saved.recording!=recording||saved.draft_sha256!=draft_hash(raw)||!valid_saved(&saved.data){return None}
+    Some(saved.data)
+}
+
 fn key(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
@@ -51,6 +82,15 @@ pub(super) fn apply(
         .map(|(i, l)| (i, key(&l.text)))
         .collect();
     if before.is_empty() || after.is_empty() || before.len() > 800 || after.len() > 800 {
+        return None;
+    }
+    // A plain/custom replacement can only inherit verified old time cues
+    // if visible nonempty lines still correspond in order. Blank separators
+    // don't change that identity.
+    if !old.synced || !super::lyric_edit_policy::same_order(
+        &before.iter().map(|(_,k)|k.clone()).collect::<Vec<_>>(),
+        &after.iter().map(|(_,k)|k.clone()).collect::<Vec<_>>(),
+    ) {
         return None;
     }
     // Weigh the visible text before phonetic normalization (e.g. "wo" -> "o").
@@ -134,7 +174,10 @@ pub(super) fn apply(
         a = x + 1;
         b = y + 1;
     }
-    draft.synced = old.synced && draft.lines.iter().any(|l| l.time_sec.is_some());
+    let valid=draft.lines.iter().filter_map(|l|l.time_sec).try_fold(-1.,|last,t|
+        (t.is_finite()&&t>=0.&&t>last).then_some(t)).is_some();
+    if !valid {return None;}
+    draft.synced = old.synced && draft.lines.iter().any(|l|!l.text.trim().is_empty()&&l.time_sec.is_some());
     Some(draft)
 }
 
@@ -191,6 +234,19 @@ mod tests {
         assert_eq!(lyrics::active_line(&loaded, 3.), Some(0));
         assert_eq!(lyrics::active_line(&loaded, 5.), None);
         assert_eq!(lyrics::active_line(&loaded, 6.1), Some(2));
+    }
+    #[test]
+    fn custom_save_backup_is_recording_and_draft_bound() {
+        let old=draft("[00:01]first little line\n[00:05]second little line\n[00:09]third little line");
+        let raw="first little line\n\nsecond little line\nthird little line";
+        let edited=apply(&old,draft(raw),false,false).unwrap();
+        let json=encode_timing("recording-one",raw,&edited).unwrap();
+        let restored=restore_timing("recording-one",raw,&json).unwrap();
+        assert!(restored.synced);
+        assert_eq!(lyrics::active_line(&restored,5.1),Some(2));
+        assert!(restore_timing("other-recording",raw,&json).is_none());
+        assert!(restore_timing("recording-one","unrelated replacement",&json).is_none());
+        assert!(encode_timing("recording-one","plain",&draft("plain")).is_none());
     }
     #[test]
     fn split_cue_and_explicit_time() {

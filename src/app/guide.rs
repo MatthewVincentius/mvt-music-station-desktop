@@ -95,6 +95,17 @@ impl MvtApp {
                     if let Ok(json) = serde_json::to_string(&data) {
                         if let Ok(conn) = self.db.lock() {
                             let _ = db::set_setting(&conn, &key, &json);
+                            if data.source=="Tersimpan" {
+                                if let Some((tr,_))=self.guide.audio.as_ref(){
+                                    if self.lyrics_key==tr.track_key {
+                                        if let Some(raw)=db::get_custom_lyric(&conn,&tr.track_key){
+                                            if let Some(backup)=lyric_edits::encode_timing(&key,&raw,&data){
+                                                let _=db::set_setting(&conn,&lyric_edits::timing_key(&tr.track_key),&backup);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -320,11 +331,10 @@ impl MvtApp {
                 },
             ));
         }
-        if d.lines.iter().any(|l| l.time_sec.is_some())
-            && !d
-                .lines
-                .iter()
-                .any(|l| l.text.is_empty() && l.time_sec.is_none())
+        // Blank edited separators do not invalidate verified timing.
+        // A plain/unverified timeline must not be forced into Sync On.
+        if super::lyric_edit_policy::controls_available(d.synced,d.lines.iter().any(|l|
+            !l.text.trim().is_empty()&&l.time_sec.is_some_and(|t|t.is_finite()&&t>=0.)))
         {
             actions.push((
                 2,
@@ -362,13 +372,9 @@ impl MvtApp {
                             0 => this.guide.original = !this.guide.original,
                             1 => this.start_ai(),
                             2 => {
-                                if let Some(d) = this.lyrics_data.as_mut() {
-                                    if !d.synced {
-                                        d.synced = true;
-                                        this.guide.sync_off = false
-                                    } else {
-                                        this.guide.sync_off = !this.guide.sync_off
-                                    }
+                                if this.lyrics_data.as_ref().is_some_and(|d|d.synced) {
+                                    this.guide.sync_off = !this.guide.sync_off;
+                                    if this.guide.sync_off {this.guide.active=None;}
                                 }
                             }
                             _ => {

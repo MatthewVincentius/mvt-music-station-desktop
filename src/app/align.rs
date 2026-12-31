@@ -767,6 +767,31 @@ fn align(lines: &mut [LyricLine], heard: &[(char, f64)]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn multiscript_complete_segment_survives_fragmented_utf8_tokens() {
+        let seg=serde_json::json!({
+            "text":"오늘 하늘","offsets":{"from":1000,"to":2400},
+            "tokens":[{"text":"오\u{fffd}","p":0.92},{"text":"\u{fffd} 하늘","p":0.84}]
+        });
+        let (piece,fragmented)=segment_piece(&seg,10.);
+        assert!(fragmented);
+        let p=piece.unwrap();
+        assert_eq!(p.text,"오늘 하늘");
+        assert_eq!((p.start,p.end),(11.,12.4));
+        let mut bad=seg.clone();bad["text"]=serde_json::json!("오늘\u{fffd}하늘");
+        assert!(segment_piece(&bad,10.).0.is_none());
+    }
+    #[test]
+    fn multiscript_japanese_kana_matches_romanized_lyrics_without_editing_text() {
+        let mut lines=lyrics::parse_synced_lrc(
+            "[00:01]aoi sora\n[00:05]shiroi kumo\n[00:10]chiisana hana",false);
+        let old=lines.clone();
+        let pieces=[("あおいそら",11.),("しろいくも",15.),("ちいさなはな",20.)].into_iter()
+            .map(|(text,start)|multiscript::Piece{text:text.into(),start,end:start+1.}).collect::<Vec<_>>();
+        compare_timing(&mut lines,&pieces,30.,true,&AtomicBool::new(false)).unwrap();
+        assert_eq!(lines.iter().map(|l|l.time_sec.unwrap()).collect::<Vec<_>>(),vec![11.,15.,20.]);
+        assert!(old.iter().zip(&lines).all(|(a,b)|a.text==b.text&&a.display==b.display));
+    }
+    #[test]
     fn kana_alignment_is_bounded_by_the_active_cue() {
         let data = serde_json::json!({"text":"このときを", "offsets":{"from":1000,"to":2400}, "tokens":[{"text":"このときを","p":0.96}]});
         let mut lines =

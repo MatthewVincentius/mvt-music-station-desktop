@@ -36,8 +36,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/multiscript-policy-tests.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition=2021 --test src/app/lyric_edit_policy.rs -o "$env:RUNNER_TEMP/editor-policy-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/editor-policy-tests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile Windows app
         run: cargo build --release --locked --jobs 3
+      - name: Integrated editor and script alignment fixtures only
+        if: github.ref_name == 'fix/korean-timing-413'
+        shell: pwsh
+        run: |
+          cargo test --release --locked --jobs 3 --bin mvt-music-station app::lyric_edits::tests -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked --jobs 3 --bin mvt-music-station app::align::tests::multiscript_ -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Reuse exact previous bundled tools and verify payload
         shell: pwsh
         run: |
