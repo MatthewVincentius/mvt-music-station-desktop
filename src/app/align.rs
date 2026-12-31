@@ -402,11 +402,35 @@ fn segment_piece(seg:&serde_json::Value,base:f64)->(Option<multiscript::Piece>,b
     (full,fragmented)
 }
 
-fn compare_timing(lines:&mut [LyricLine],pieces:&[multiscript::Piece],duration:f64,ja:bool,stop:&AtomicBool)->Result<()> {
+fn precise_segment_tokens(seg:&serde_json::Value,base:f64)->Option<Vec<multiscript::Piece>> {
+    let full=seg["text"].as_str()?;
+    let start=seg["offsets"]["from"].as_f64()?/1000.;
+    let end=seg["offsets"]["to"].as_f64()?/1000.;
+    if !start.is_finite()||!end.is_finite()||start<0.||end<=start||end>10.1{return None}
+    let mut pieces=Vec::new();
+    let mut text=String::new();
+    let mut previous=start;
+    for token in seg["tokens"].as_array()?{
+        let t=token["text"].as_str().unwrap_or("");
+        if t.starts_with("[_")||!t.chars().any(char::is_alphanumeric){continue}
+        let confidence=token["p"].as_f64()?;
+        let a=token["offsets"]["from"].as_f64()?/1000.;
+        let b=token["offsets"]["to"].as_f64()?/1000.;
+        if t.contains('\u{fffd}')||!confidence.is_finite()||confidence<0.35||confidence>1.
+            ||!a.is_finite()||!b.is_finite()||a<previous||a<start||b<=a||b>end+0.05{return None}
+        previous=b;
+        text.push_str(t);
+        pieces.push(multiscript::Piece{text:t.to_owned(),start:base+a,end:base+b});
+    }
+    if pieces.is_empty()||norm(&text).collect::<String>()!=norm(full).collect::<String>(){return None}
+    Some(pieces)
+}
+
+fn compare_timing(lines:&mut [LyricLine],pieces:&[multiscript::Piece],precise:&[multiscript::Piece],duration:f64,ja:bool,stop:&AtomicBool)->Result<()> {
     check(stop)?;
     let current:Vec<_>=lines.iter().map(|l|multiscript::Timing{start:l.time_sec,end:l.end_sec}).collect();
     let original:Vec<_>=lines.iter().map(|l|l.text.as_str()).collect();
-    let native=multiscript::propose(&original,&current,pieces,duration);
+    let native=multiscript::propose(&original,&current,precise,duration);
     check(stop)?;
     let other=if ja{
         // Contextual romaji is used for comparison only. Display strings,
@@ -477,6 +501,8 @@ pub fn analyze(
         korean_text,japanese_text,korean_latin,japanese_latin,lang,data.lines.len(),
         data.lines.iter().filter(|l|l.time_sec.is_some()).count(),duration));
     let mut pieces=Vec::new();
+    let mut precise=Vec::new();
+    let mut exact_token_spans=0usize;
     let mut fragmented_segments=0usize;
     let mut fallback_segments=0usize;
     let mut kana = Vec::new();
@@ -530,7 +556,15 @@ pub fn analyze(
                     fallback_segments+=1;
                 }
             }
-            if let Some(p)=piece{pieces.push(p);}
+            if let Some(p)=piece{
+                if !fragmented {
+                    if let Some(tokens)=precise_segment_tokens(seg,start as f64){
+                        exact_token_spans+=tokens.len();
+                        precise.extend(tokens);
+                    }else{precise.push(p.clone());}
+                }else{precise.push(p.clone());}
+                pieces.push(p);
+            }
             if lang == "ja" {
                 if let Some(cue) = phonetic_segment(seg, start as f64) {
                     kana.push(cue);
@@ -554,16 +588,17 @@ pub fn analyze(
     }
     check(&stop)?;
     pieces.sort_by(|a,b|a.start.total_cmp(&b.start));
+    precise.sort_by(|a,b|a.start.total_cmp(&b.start));
     let heard_korean=pieces.iter().any(|p|multiscript::hangul(&p.text));
     let heard_japanese=pieces.iter().any(|p|japanese_script(&p.text));
     crate::logger::log_info("AI_ALIGN",&format!(
-        "transcript aggregate: valid spans {}; fragmented spans {}; whole-segment fallback {}; token characters {}; Korean {}; Japanese {}",
-        pieces.len(),fragmented_segments,fallback_segments,heard.len(),heard_korean,heard_japanese));
+        "transcript aggregate: valid spans {}; fragmented spans {}; whole-segment fallback {}; precise token spans {}; token characters {}; Korean {}; Japanese {}",
+        pieces.len(),fragmented_segments,fallback_segments,exact_token_spans,heard.len(),heard_korean,heard_japanese));
     let korean=korean_text||lang=="ko"||(matches!(lang,"auto"|"en")&&heard_korean);
     let japanese=!korean&&(japanese_text||lang=="ja"||(matches!(lang,"auto"|"en")&&heard_japanese));
     if korean||japanese {
         let mut revised=data.lines.clone();
-        match compare_timing(&mut revised,&pieces,duration,japanese,&stop) {
+        match compare_timing(&mut revised,&pieces,&precise,duration,japanese,&stop) {
             Ok(())=>{
                 data.lines=revised;
                 data.synced=true;
@@ -573,7 +608,7 @@ pub fn analyze(
             Err(e) if e!="No reliable match"=>return Err(e),
             // For Japanese preserve established contextual timing/reading
             // behavior as fallback; Korean never uses Japanese phonetics.
-            Err(e) if korean=>return Err(e),
+            Err(e) if korean||data.source=="Tersimpan"=>return Err(e),
             Err(_)=>crate::logger::log_info("AI_ALIGN","Japanese comparison insufficient; using existing contextual alignment"),
         }
     }
@@ -781,13 +816,25 @@ mod tests {
         assert!(segment_piece(&bad,10.).0.is_none());
     }
     #[test]
+    fn multiscript_native_token_timing_requires_coherent_spans() {
+        let seg=serde_json::json!({
+            "text":"오늘 하늘","offsets":{"from":1000,"to":2400},
+            "tokens":[{"text":"오늘","offsets":{"from":1000,"to":1450},"p":0.91},
+                {"text":" 하늘","offsets":{"from":1700,"to":2400},"p":0.9}]
+        });
+        let p=precise_segment_tokens(&seg,10.).unwrap();
+        assert_eq!(p.len(),2);assert_eq!(p[1].start,11.7);
+        let mut invalid=seg.clone();invalid["tokens"][1]["offsets"]["from"]=serde_json::json!(900);
+        assert!(precise_segment_tokens(&invalid,10.).is_none());
+    }
+    #[test]
     fn multiscript_japanese_kana_matches_romanized_lyrics_without_editing_text() {
         let mut lines=lyrics::parse_synced_lrc(
             "[00:01]aoi sora\n[00:05]shiroi kumo\n[00:10]chiisana hana",false);
         let old=lines.clone();
         let pieces=[("あおいそら",11.),("しろいくも",15.),("ちいさなはな",20.)].into_iter()
             .map(|(text,start)|multiscript::Piece{text:text.into(),start,end:start+1.}).collect::<Vec<_>>();
-        compare_timing(&mut lines,&pieces,30.,true,&AtomicBool::new(false)).unwrap();
+        compare_timing(&mut lines,&pieces,&pieces,30.,true,&AtomicBool::new(false)).unwrap();
         assert_eq!(lines.iter().map(|l|l.time_sec.unwrap()).collect::<Vec<_>>(),vec![11.,15.,20.]);
         assert!(old.iter().zip(&lines).all(|(a,b)|a.text==b.text&&a.display==b.display));
     }

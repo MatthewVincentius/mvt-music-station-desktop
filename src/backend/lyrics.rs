@@ -691,14 +691,20 @@ pub async fn fetch_lyrics(
 }
 
 pub fn active_line(data: &LyricsResult, now: f64) -> Option<usize> {
-    data.lines
-        .iter()
-        .rposition(|l| l.time_sec.is_some_and(|s| s <= now))
-        .filter(|&i| {
-            let line = &data.lines[i];
-            !line.text.is_empty()
-                && now < line.end_sec.unwrap_or_else(|| line.time_sec.unwrap() + 14.)
-        })
+    if !data.synced || !now.is_finite() {return None;}
+    let i=data.lines.iter().rposition(|l|l.time_sec.is_some_and(|s|s.is_finite()&&s>=0.&&s<=now))?;
+    let line=&data.lines[i];
+    if line.text.trim().is_empty(){return None;}
+    let start=line.time_sec?;
+    let end=match line.end_sec{
+        Some(e) if e.is_finite()&&e>start=>e,
+        Some(_)=>return None,
+        None=>start+14.,
+    };
+    // A timed empty row is a real gap; the next lyric never becomes active
+    // before its own start, and an explicit end can leave an inactive gap.
+    let next=data.lines[i+1..].iter().find_map(|l|l.time_sec.filter(|t|t.is_finite()&&*t>=start));
+    (now<next.map_or(end,|t|t.min(end))).then_some(i)
 }
 
 pub fn video_cues(raw: &[u8], duration: f64) -> Option<LyricsResult> {
@@ -930,6 +936,18 @@ mod tests {
         assert!(to_romaji_line("長い一日").ends_with("ichinichi"));
         assert!(to_romaji_line("一日に").contains("tsuitachi"));
         assert!(!to_romaji_line("四月一日に").contains("ichinichi"));
+    }
+    #[test]
+    fn explicit_instrumental_gap_never_highlights_next_early() {
+        let mut lines=parse_synced_lrc("[00:01]first short line\n[00:03]\n[00:09]second short line",false);
+        lines[0].end_sec=Some(3.);
+        let mut data=LyricsResult{source:"synthetic".into(),synced:true,lines};
+        assert_eq!(active_line(&data,2.99),Some(0));
+        assert_eq!(active_line(&data,3.),None);
+        assert_eq!(active_line(&data,8.99),None);
+        assert_eq!(active_line(&data,9.),Some(2));
+        data.synced=false;
+        assert_eq!(active_line(&data,9.),None);
     }
     #[test]
     fn caption_gaps_and_intro() {

@@ -50,6 +50,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --release --locked --jobs 3 --bin mvt-music-station app::align::tests::multiscript_ -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --locked --jobs 3 --bin mvt-music-station backend::lyrics::tests::explicit_instrumental_gap_never_highlights_next_early -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Reuse exact previous bundled tools and verify payload
         shell: pwsh
         run: |

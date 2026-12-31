@@ -55,14 +55,17 @@ pub(crate) struct Timing {pub start:Option<f64>,pub end:Option<f64>}
 struct Hit{line:usize, time:f64}
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct Evidence {pub anchors:usize,pub total:usize,pub method:&'static str}
-fn series(pieces:&[Piece],view:View)->Vec<(char,f64)> {
+fn series(pieces:&[Piece],view:View)->Vec<(char,f64,bool)> {
     let mut heard=vec![];
     for p in pieces {
         let chars=normalized(&p.text,view);
         let count=chars.len();
         for (i,c) in chars.into_iter().enumerate() {
             let t=p.start+(p.end-p.start)*i as f64/count as f64;
-            if heard.last().is_none_or(|&(_,prev)|t>=prev) {heard.push((c,t));}
+            // Only a verified segment/token start is an onset candidate.
+            // Interior characters retain order but cannot manufacture an
+            // early line start from a linear interpolation.
+            if heard.last().is_none_or(|&(_,prev,_)|t>=prev) {heard.push((c,t,i==0));}
         }
     }
     heard
@@ -85,8 +88,8 @@ fn anchors(lines:&[&str],pieces:&[Piece],view:View)->Vec<Hit> {
         if positions.len()>1000{continue}
         for &i in positions {
             let Some(window)=heard.get(i..i+l.len()) else {continue};
-            if window.last().unwrap().1-window[0].1>10.0 {continue}
-            if window.iter().zip(l).all(|((c,_),q)|c==q) {
+            if !window[0].2||window.last().unwrap().1-window[0].1>10.0 {continue}
+            if window.iter().zip(l).all(|((c,_,_),q)|c==q) {
                 let t=window[0].1;
                 if candidates.last().is_none_or(|prev:&f64|(t-*prev).abs()>0.7){candidates.push(t);}
             }
@@ -160,19 +163,39 @@ pub(crate) fn propose(lines:&[&str],old:&[Timing],pieces:&[Piece],duration:f64)-
     if best.len()*4<total*3 {return Err(evidence)}
     let mut next=vec![Timing{start:None,end:None};old.len()];
     for h in &best {next[h.line].start=Some(h.time);}
-    for pair in best.windows(2) {
-        let (a,b)=(pair[0],pair[1]);
-        if b.line-a.line>3||b.time-a.time>12. {continue}
-        for i in a.line+1..b.line {
-            if !lines[i].trim().is_empty(){next[i].start=Some(a.time+(b.time-a.time)*(i-a.line) as f64/(b.line-a.line) as f64)}
-        }
-    }
+    // Nonuniform correction requires independent onset evidence for
+    // every nonempty row. Only a coherent verified global shift above
+    // may carry a cue without an observed onset.
     // Don't destroy previously timed cues or falsely advertise complete sync.
     if next.iter().zip(lines).any(|(t,l)|!l.trim().is_empty()&&t.start.is_none()) {return Err(evidence)}
+    // Timed blank rows are real silence boundaries, not interpolation
+    // targets. Preserve them only if adjacent independent vocal anchors
+    // agree on the local shift; otherwise reject this nonuniform rewrite.
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty(){continue}
+        let Some(gap)=old[i].start else {continue};
+        let a=best.iter().rev().find(|h|h.line<i);
+        let b=best.iter().find(|h|h.line>i);
+        let (Some(a),Some(b))=(a,b) else{return Err(evidence)};
+        let (Some(old_a),Some(old_b))=(old[a.line].start,old[b.line].start) else{return Err(evidence)};
+        let (da,db)=(a.time-old_a,b.time-old_b);
+        if (da-db).abs()>0.65{return Err(evidence)}
+        let shift=(da+db)/2.;
+        let t=gap+shift;
+        if t<=a.time||t>=b.time{return Err(evidence)}
+        next[i].start=Some(t);
+        next[i].end=old[i].end.map(|e|e+shift);
+    }
     for i in 0..next.len() {
         if let Some(t)=next[i].start {
             let limit=next[i+1..].iter().find_map(|c|c.start).unwrap_or(duration);
-            next[i].end=Some((t+8.).min(limit));
+            // Keep an existing explicit vocal end relative to the newly
+            // verified start; do not manufacture an end for unknown silence.
+            if let (Some(old_start),Some(old_end))=(old[i].start,old[i].end){
+                let end=(old_end+(t-old_start)).min(limit);
+                if !end.is_finite()||end<=t{return Err(evidence)}
+                next[i].end=Some(end);
+            }
         }
     }
     if !valid(&next,duration){return Err(evidence)}
@@ -241,6 +264,25 @@ mod tests {
         assert!(propose(&l,&plain,&p[..2],31.).is_err());
         assert!(propose(&l,&plain,&p[1..],31.).is_err());
         assert!(plain.iter().all(|c|c.start.is_none()));
+    }
+    #[test]
+    fn gap_boundaries_preserved_and_no_interpolation_across_blank(){
+        let l=["first clear line","","second clear line","third clear line","fourth clear line"];
+        let p=[piece(l[0],11.),piece(l[2],17.),piece(l[3],21.),piece(l[4],25.)];
+        let old=[Timing{start:Some(1.),end:Some(3.)},Timing{start:Some(3.),end:None},cue(7.),cue(11.),cue(15.)];
+        let (t,_)=propose(&l,&old,&p,32.).unwrap();
+        assert_eq!(t[0].end,Some(13.));assert_eq!(t[1].start,Some(13.));assert_eq!(t[2].start,Some(17.));
+        // Contradictory local shifts cannot justify moving an explicit gap.
+        let divergent=[piece(l[0],11.),piece(l[2],20.),piece(l[3],24.),piece(l[4],28.)];
+        assert!(propose(&l,&old,&divergent,35.).is_err());
+        let plain=[Timing{start:None,end:None};5];
+        let missing=[piece(l[0],11.),piece(l[3],21.),piece(l[4],25.)];
+        assert!(propose(&l,&plain,&missing,32.).is_err());
+        // The second line appears inside a long recognized segment, but
+        // its true onset within that span is unknown: do not fabricate it.
+        let joined=[Piece{text:format!("{} {}",l[0],l[2]),start:11.,end:20.},
+            piece(l[3],21.),piece(l[4],25.)];
+        assert!(propose(&l,&plain,&joined,32.).is_err());
     }
     #[test]
     fn duration_and_order_guard(){

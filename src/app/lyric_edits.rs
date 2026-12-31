@@ -141,10 +141,9 @@ pub(super) fn apply(
             let line = &mut draft.lines[row];
             line.time_sec = src.time_sec;
             line.end_sec = src.end_sec.or_else(|| {
-                old.lines
-                    .get(before[index].0 + 1)
-                    .filter(|l| l.text.is_empty())
-                    .and_then(|l| l.time_sec)
+                old.lines[before[index].0+1..].iter()
+                    .take_while(|l|l.text.trim().is_empty())
+                    .find_map(|l|l.time_sec)
             });
             if !original && (j == y || x - a == y - b) {
                 line.display = Some(std::mem::replace(&mut line.text, src.text.clone()));
@@ -158,8 +157,7 @@ pub(super) fn apply(
                 let first = b + ((index - a) * count).div_ceil(n);
                 let last = b + ((index - a + 1) * count).div_ceil(n);
                 if let Some(t) = src.time_sec {
-                    let end = src
-                        .end_sec
+                    let end = line.end_sec
                         .or_else(|| old.lines.get(before[index].0 + 1).and_then(|l| l.time_sec))
                         .unwrap_or(t + 4.);
                     let end = end.min(t + 8.);

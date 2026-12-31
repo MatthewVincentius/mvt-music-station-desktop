@@ -248,14 +248,11 @@ impl MvtApp {
             self.guide.active = None;
             return self.guide.running;
         }
-        // Interpolate between audio snapshots without increasing the audio thread's wake rate.
+        // Highlight from the last actual audio-engine position, not a
+        // wall-clock extrapolation that can cross a cue while audio stalls.
         let snap = self.audio.snapshot();
         let position = if !self.dragging_seek && snap.is_playing && !snap.pending_start {
             snap.position_sec
-                + snap
-                    .sampled_at
-                    .map(|t| t.elapsed().as_secs_f64().min(0.15))
-                    .unwrap_or_default()
         } else {
             self.current_sec
         };
