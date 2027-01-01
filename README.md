@@ -29,7 +29,7 @@ Di Windows, installer menggunakan lokasi instalasi sebelumnya saat memperbarui a
 
 ### Lokasi unduhan
 
-Buka **Pengaturan ? Unduhan ? Ubah** untuk memilih folder tujuan. Pilihan ini berlaku untuk unduhan berikutnya. Lagu yang sudah disimpan tetap diputar dari lokasi semula. Aktifkan **Tanyakan lokasi penyimpanan setiap kali mengunduh** untuk memilih folder dan nama file per lagu tanpa mengubah folder utama.
+Buka **Pengaturan -> Unduhan -> Ubah** untuk memilih folder tujuan. Pilihan ini berlaku untuk unduhan berikutnya. Lagu yang sudah disimpan tetap diputar dari lokasi semula. Aktifkan **Tanyakan lokasi penyimpanan setiap kali mengunduh** untuk memilih folder dan nama file per lagu tanpa mengubah folder utama.
 
 ## Mengikuti dan menyunting lirik
 
